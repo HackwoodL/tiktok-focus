@@ -59,7 +59,7 @@ class TikTokAudioSilencer {
         }
         lastEnforceMono = nowMono
         if (mute) {
-            enforceMuteAll()
+            enforceMuteAll(pauseUnpausedEngines = stateChanged)
         } else {
             restoreAll()
         }
@@ -375,6 +375,12 @@ class TikTokAudioSilencer {
             pausedTracker.drainEnginesToResume()
         }
         for (engine in candidates) {
+            val released = try {
+                XposedHelpers.callMethod(engine, "isReleased") as? Boolean == true
+            } catch (_: Throwable) {
+                false
+            }
+            if (released) continue
             unsilenceEngine(engine)
             var resumed = false
             try {
@@ -391,13 +397,22 @@ class TikTokAudioSilencer {
         }
     }
 
-    private fun enforceMuteAll() {
+    private fun enforceMuteAll(pauseUnpausedEngines: Boolean) {
         synchronized(handleLock) {
             for (h in activeTtHandles) {
                 applyNativeMuteLocked(h, true)
             }
         }
-        snapshotEngines().forEach { silenceEngine(it, pause = true) }
+        snapshotEngines().forEach { engine ->
+            val needPause = synchronized(engineLock) {
+                if (pauseUnpausedEngines) {
+                    !pausedTracker.isAlreadyPausedBySilencer(engine)
+                } else {
+                    pausedTracker.shouldSilencerPause(engine)
+                }
+            }
+            silenceEngine(engine, pause = needPause)
+        }
         snapshotTracks().forEach { applyTrackVolume(it, 0f) }
     }
 
@@ -443,7 +458,11 @@ class TikTokAudioSilencer {
                 pausedOk = true
             } catch (_: Throwable) {
             } finally {
-                silencerCallingPause.set(prev)
+                if (prev) {
+                    silencerCallingPause.set(true)
+                } else {
+                    silencerCallingPause.remove()
+                }
             }
             if (pausedOk) {
                 synchronized(engineLock) {

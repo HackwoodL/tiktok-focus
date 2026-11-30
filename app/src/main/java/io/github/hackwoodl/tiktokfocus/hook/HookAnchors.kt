@@ -12,6 +12,7 @@ object HookAnchors {
         "androidx.fragment.app.SAFTikTokFragment",
         "androidx.fragment.app.SAFBaseFragment"
     )
+    const val SAF_ROOT_SCENE_CLASS = "com.ss.android.ugc.aweme.SAFFragmentRootScene"
 
     // Verified ByteDance player classes in TikTok v47.9.3 DEX
     const val TT_PLAYER_CLASS = "com.ss.ttm.player.TTPlayer"

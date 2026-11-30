@@ -30,21 +30,46 @@ object TikTokFocusPolicy {
 
     /**
      * Resolves whether TikTok's Home SAF container (MainRootFragment) is currently on top
-     * from a live snapshot of MainActivity's FragmentManager tree.
+     * from BOTH:
+     * 1. TikTok's ordered ByteDance NavigationScene SAF stack (bottom-to-top), where the top-most
+     *    non-hidden / non-removing / non-detached scene IS the active SAF page even during
+     *    MainActivity#onStart / onResume BEFORE sceneLifecycleDispatcher restarts child fragments,
+     *    and during Detail#onStop when popping back onto Search;
+     * 2. Traditional FragmentManager snapshots (supporting add + hide(MainRootFragment) and
+     *    direct overlay FragmentTransactions on non-NavigationScene or future TikTok builds).
      */
     fun resolveTopSafIsHome(
-        snapshots: List<SafFragmentState>,
+        navStackBottomToTop: List<SafFragmentState> = emptyList(),
+        fragmentManagerSnapshots: List<SafFragmentState> = emptyList(),
         fallbackIsHome: Boolean
     ): Boolean {
-        if (snapshots.any { it.isActiveNonHomeSaf }) return false
-        val hasHiddenMainRoot = snapshots.any {
+        val topNav = navStackBottomToTop.lastOrNull {
+            !it.isHidden && !it.isRemoving && !it.isDetached
+        }
+        if (topNav != null) {
+            if (topNav.isNonHomeSaf) return false
+            // Top of NavigationScene is MainRoot; still check FragmentManager in case a non-home
+            // SAF fragment was overlaid or hid MainRoot directly via FragmentTransaction.
+            if (fragmentManagerSnapshots.any { it.isActiveNonHomeSaf }) return false
+            val hasHiddenMainRoot = fragmentManagerSnapshots.any {
+                it.isMainRoot && it.isAdded && !it.isRemoving && !it.isDetached && it.isHidden
+            }
+            val hasVisibleMainRoot = fragmentManagerSnapshots.any {
+                it.isMainRoot && it.isAdded && !it.isRemoving && !it.isDetached && !it.isHidden
+            }
+            if (hasHiddenMainRoot && !hasVisibleMainRoot) return false
+            return true
+        }
+
+        if (fragmentManagerSnapshots.any { it.isActiveNonHomeSaf }) return false
+        val hasHiddenMainRoot = fragmentManagerSnapshots.any {
             it.isMainRoot && it.isAdded && !it.isRemoving && !it.isDetached && it.isHidden
         }
-        val hasVisibleMainRoot = snapshots.any {
+        val hasVisibleMainRoot = fragmentManagerSnapshots.any {
             it.isMainRoot && it.isAdded && !it.isRemoving && !it.isDetached && !it.isHidden
         }
         if (hasHiddenMainRoot && !hasVisibleMainRoot) return false
-        if (snapshots.isEmpty()) return fallbackIsHome
+        if (fragmentManagerSnapshots.isEmpty()) return fallbackIsHome
         return true
     }
 
@@ -73,24 +98,21 @@ object TikTokFocusPolicy {
     }
 
     /**
-     * Only tracks an Excluded root view while the user is still on a feed bottom tab and Home SAF
-     * (e.g., swipe-left UserProfileFragment); non-feed bottom tabs (Inbox / Profile) and non-home SAF
-     * roots are already unmuted directly without risking 1-frame async tab-switch audio leaks.
+     * Decides whether an Excluded fragment's root View should be tracked as a live screen-geometry
+     * candidate (e.g., swipe-left UserProfileFragment on page 1 of MainPageFragment while on Home).
+     * Non-feed bottom tabs (Inbox / Profile) and non-home SAF roots are unmuted directly and never
+     * tracked here, preventing stale 1-frame tab-switch audio leaks.
      */
-    fun shouldTrackExcludedRoot(
+    fun shouldTrackExcludedCandidate(
         isHiddenOrAncestorHidden: Boolean,
         isRemovingOrDetached: Boolean,
-        userVisibleHint: Boolean,
         topSafIsHome: Boolean,
-        isCurrentTabFeedContainer: Boolean,
-        isViewOccupyingScreen: Boolean
+        isCurrentTabFeedContainer: Boolean
     ): Boolean =
         !isHiddenOrAncestorHidden &&
             !isRemovingOrDetached &&
-            userVisibleHint &&
             topSafIsHome &&
-            isCurrentTabFeedContainer &&
-            isViewOccupyingScreen
+            isCurrentTabFeedContainer
 
     /**
      * Evaluates the desired audio focus action for TikTokFeedGuard.
@@ -158,6 +180,17 @@ object TikTokFocusPolicy {
             pausedBySilencerOrder[engine] = order
             return true
         }
+
+        fun isAlreadyPausedBySilencer(engine: Any): Boolean =
+            pausedBySilencerOrder.containsKey(engine)
+
+        /**
+         * Returns true when an engine requested playback and has not yet been paused by this silencer.
+         * Prevents periodic throttled enforceMuteAll() calls from spamming host TTVideoEngine#pause()
+         * (which allocates telemetry HashMap/JSONObjects in TikTok's MTTVideoEngine on every call).
+         */
+        fun shouldSilencerPause(engine: Any): Boolean =
+            wantedPlayOrder.containsKey(engine) && !pausedBySilencerOrder.containsKey(engine)
 
         fun onHostPausedOrStopped(engine: Any) {
             wantedPlayOrder.remove(engine)

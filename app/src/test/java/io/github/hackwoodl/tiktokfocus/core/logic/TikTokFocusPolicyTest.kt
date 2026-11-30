@@ -45,16 +45,16 @@ class TikTokFocusPolicyTest {
     @Test
     fun safResolutionHandlesAddHideResumeAndOverlayPopBack() {
         // Cold start before fragments attach uses fallback
-        assertTrue(TikTokFocusPolicy.resolveTopSafIsHome(emptyList(), fallbackIsHome = true))
-        assertFalse(TikTokFocusPolicy.resolveTopSafIsHome(emptyList(), fallbackIsHome = false))
+        assertTrue(TikTokFocusPolicy.resolveTopSafIsHome(fragmentManagerSnapshots = emptyList(), fallbackIsHome = true))
+        assertFalse(TikTokFocusPolicy.resolveTopSafIsHome(fragmentManagerSnapshots = emptyList(), fallbackIsHome = false))
 
         // Normal Home foreground
-        assertTrue(TikTokFocusPolicy.resolveTopSafIsHome(listOf(mainRoot()), fallbackIsHome = false))
+        assertTrue(TikTokFocusPolicy.resolveTopSafIsHome(fragmentManagerSnapshots = listOf(mainRoot()), fallbackIsHome = false))
 
         // add + hide(MainRootFragment): background/resume firing MainRootFragment#onResume while hidden MUST stay non-home
         assertFalse(
             TikTokFocusPolicy.resolveTopSafIsHome(
-                listOf(mainRoot(hidden = true), nonHomeSaf(hidden = false, started = true)),
+                fragmentManagerSnapshots = listOf(mainRoot(hidden = true), nonHomeSaf(hidden = false, started = true)),
                 fallbackIsHome = true
             )
         )
@@ -62,7 +62,7 @@ class TikTokFocusPolicyTest {
         // Even an unknown SAF that hides MainRootFragment must not falsely report Home
         assertFalse(
             TikTokFocusPolicy.resolveTopSafIsHome(
-                listOf(mainRoot(hidden = true)),
+                fragmentManagerSnapshots = listOf(mainRoot(hidden = true)),
                 fallbackIsHome = true
             )
         )
@@ -70,7 +70,7 @@ class TikTokFocusPolicyTest {
         // add WITHOUT hiding MainRootFragment: visible non-home SAF on top -> non-home
         assertFalse(
             TikTokFocusPolicy.resolveTopSafIsHome(
-                listOf(mainRoot(hidden = false), nonHomeSaf(hidden = false, started = true)),
+                fragmentManagerSnapshots = listOf(mainRoot(hidden = false), nonHomeSaf(hidden = false, started = true)),
                 fallbackIsHome = true
             )
         )
@@ -78,7 +78,7 @@ class TikTokFocusPolicyTest {
         // Pressing Back pops non-home SAF (excluded on onStop/onDestroyView) without MainRootFragment#onResume -> back to Home
         assertTrue(
             TikTokFocusPolicy.resolveTopSafIsHome(
-                listOf(mainRoot(hidden = false)),
+                fragmentManagerSnapshots = listOf(mainRoot(hidden = false)),
                 fallbackIsHome = false
             )
         )
@@ -86,7 +86,7 @@ class TikTokFocusPolicyTest {
         // Stacked SAF (MainRoot hidden + Search visible + Detail tearing down/excluded) -> still non-home
         assertFalse(
             TikTokFocusPolicy.resolveTopSafIsHome(
-                listOf(mainRoot(hidden = true), nonHomeSaf(hidden = false, started = true)),
+                fragmentManagerSnapshots = listOf(mainRoot(hidden = true), nonHomeSaf(hidden = false, started = true)),
                 fallbackIsHome = true
             )
         )
@@ -94,21 +94,87 @@ class TikTokFocusPolicyTest {
         // Cached hidden non-home SAF alongside visible MainRoot -> Home (must NOT leak audio!)
         assertTrue(
             TikTokFocusPolicy.resolveTopSafIsHome(
-                listOf(mainRoot(hidden = false), nonHomeSaf(hidden = true, started = true)),
+                fragmentManagerSnapshots = listOf(mainRoot(hidden = false), nonHomeSaf(hidden = true, started = true)),
                 fallbackIsHome = false
             )
         )
 
-        // Stopped, removing, detached, or unadded non-home SAF -> Home
-        assertTrue(TikTokFocusPolicy.resolveTopSafIsHome(listOf(mainRoot(), nonHomeSaf(started = false)), false))
-        assertTrue(TikTokFocusPolicy.resolveTopSafIsHome(listOf(mainRoot(), nonHomeSaf(removing = true)), false))
-        assertTrue(TikTokFocusPolicy.resolveTopSafIsHome(listOf(mainRoot(), nonHomeSaf(detached = true)), false))
-        assertTrue(TikTokFocusPolicy.resolveTopSafIsHome(listOf(mainRoot(), nonHomeSaf(added = false)), false))
+        // Stopped, removing, detached, or unadded non-home SAF in FragmentManager -> Home
+        assertTrue(TikTokFocusPolicy.resolveTopSafIsHome(fragmentManagerSnapshots = listOf(mainRoot(), nonHomeSaf(started = false)), fallbackIsHome = false))
+        assertTrue(TikTokFocusPolicy.resolveTopSafIsHome(fragmentManagerSnapshots = listOf(mainRoot(), nonHomeSaf(removing = true)), fallbackIsHome = false))
+        assertTrue(TikTokFocusPolicy.resolveTopSafIsHome(fragmentManagerSnapshots = listOf(mainRoot(), nonHomeSaf(detached = true)), fallbackIsHome = false))
+        assertTrue(TikTokFocusPolicy.resolveTopSafIsHome(fragmentManagerSnapshots = listOf(mainRoot(), nonHomeSaf(added = false)), fallbackIsHome = false))
 
         // Foreground SAF candidate check gates hidden/tearing-down fragments in onStart / onResume
         assertTrue(TikTokFocusPolicy.isForegroundSafCandidate(isHidden = false, isRemovingOrDetached = false))
         assertFalse(TikTokFocusPolicy.isForegroundSafCandidate(isHidden = true, isRemovingOrDetached = false))
         assertFalse(TikTokFocusPolicy.isForegroundSafCandidate(isHidden = false, isRemovingOrDetached = true))
+    }
+
+    @Test
+    fun navigationSceneSafStackHandlesBackgroundResumeAndStackedBackPop() {
+        // Real TikTok v47.9.3 SAFTikTokActivity#onStart / onResume order:
+        // Activity#onStart & onResume fire BEFORE sceneLifecycleDispatcher restarts DetailSafRootFragment!
+        // MainRoot is NOT hidden (only stopped) and Detail is still CREATED (started = false),
+        // yet NavigationScene stack [MainRoot, Detail] MUST immediately resolve non-home (false).
+        assertFalse(
+            TikTokFocusPolicy.resolveTopSafIsHome(
+                navStackBottomToTop = listOf(
+                    mainRoot(hidden = false, started = false),
+                    nonHomeSaf(hidden = false, started = false)
+                ),
+                fragmentManagerSnapshots = emptyList(),
+                fallbackIsHome = true
+            )
+        )
+
+        // Stacked SAF [MainRoot, Search, Detail] -> pressing Back pops Detail (excluded during Detail#onStop):
+        // Remaining NavigationScene stack [MainRoot, Search(started = false)] MUST stay non-home with zero mute glitch!
+        assertFalse(
+            TikTokFocusPolicy.resolveTopSafIsHome(
+                navStackBottomToTop = listOf(
+                    mainRoot(hidden = false, started = false),
+                    nonHomeSaf(hidden = false, started = false)
+                ),
+                fragmentManagerSnapshots = emptyList(),
+                fallbackIsHome = true
+            )
+        )
+
+        // Pressing Back from Search pops Search (excluded during Search#onStop):
+        // Remaining NavigationScene stack [MainRoot] MUST resolve Home immediately to re-mute!
+        assertTrue(
+            TikTokFocusPolicy.resolveTopSafIsHome(
+                navStackBottomToTop = listOf(mainRoot(hidden = false, started = false)),
+                fragmentManagerSnapshots = emptyList(),
+                fallbackIsHome = false
+            )
+        )
+
+        // Cached hidden or removing non-home SAF on top of NavigationScene is ignored -> resolves to MainRoot underneath
+        assertTrue(
+            TikTokFocusPolicy.resolveTopSafIsHome(
+                navStackBottomToTop = listOf(mainRoot(hidden = false), nonHomeSaf(hidden = true)),
+                fragmentManagerSnapshots = emptyList(),
+                fallbackIsHome = false
+            )
+        )
+        assertTrue(
+            TikTokFocusPolicy.resolveTopSafIsHome(
+                navStackBottomToTop = listOf(mainRoot(hidden = false), nonHomeSaf(removing = true)),
+                fragmentManagerSnapshots = emptyList(),
+                fallbackIsHome = false
+            )
+        )
+
+        // Hybrid: NavigationScene top is MainRoot, but an active non-home SAF was overlaid via FragmentManager -> non-home
+        assertFalse(
+            TikTokFocusPolicy.resolveTopSafIsHome(
+                navStackBottomToTop = listOf(mainRoot(hidden = false)),
+                fragmentManagerSnapshots = listOf(nonHomeSaf(hidden = false, started = true)),
+                fallbackIsHome = true
+            )
+        )
     }
 
     @Test
@@ -161,13 +227,11 @@ class TikTokFocusPolicyTest {
             )
         )
         assertFalse(
-            TikTokFocusPolicy.shouldTrackExcludedRoot(
+            TikTokFocusPolicy.shouldTrackExcludedCandidate(
                 isHiddenOrAncestorHidden = false,
                 isRemovingOrDetached = false,
-                userVisibleHint = true,
                 topSafIsHome = true,
-                isCurrentTabFeedContainer = false,
-                isViewOccupyingScreen = true
+                isCurrentTabFeedContainer = false
             )
         )
 
@@ -183,13 +247,11 @@ class TikTokFocusPolicyTest {
             )
         )
         assertFalse(
-            TikTokFocusPolicy.shouldTrackExcludedRoot(
+            TikTokFocusPolicy.shouldTrackExcludedCandidate(
                 isHiddenOrAncestorHidden = false,
                 isRemovingOrDetached = false,
-                userVisibleHint = true,
                 topSafIsHome = false,
-                isCurrentTabFeedContainer = true,
-                isViewOccupyingScreen = true
+                isCurrentTabFeedContainer = true
             )
         )
 
@@ -205,13 +267,28 @@ class TikTokFocusPolicyTest {
             )
         )
         assertTrue(
-            TikTokFocusPolicy.shouldTrackExcludedRoot(
+            TikTokFocusPolicy.shouldTrackExcludedCandidate(
                 isHiddenOrAncestorHidden = false,
                 isRemovingOrDetached = false,
-                userVisibleHint = true,
                 topSafIsHome = true,
-                isCurrentTabFeedContainer = true,
-                isViewOccupyingScreen = true
+                isCurrentTabFeedContainer = true
+            )
+        )
+        // Hidden or removing Excluded fragment is never tracked as a candidate
+        assertFalse(
+            TikTokFocusPolicy.shouldTrackExcludedCandidate(
+                isHiddenOrAncestorHidden = true,
+                isRemovingOrDetached = false,
+                topSafIsHome = true,
+                isCurrentTabFeedContainer = true
+            )
+        )
+        assertFalse(
+            TikTokFocusPolicy.shouldTrackExcludedCandidate(
+                isHiddenOrAncestorHidden = false,
+                isRemovingOrDetached = true,
+                topSafIsHome = true,
+                isCurrentTabFeedContainer = true
             )
         )
 
@@ -335,15 +412,26 @@ class TikTokFocusPolicyTest {
         val feedA = Any()
         val feedB = Any()
 
-        // Preloaded engine never requested playback -> silencing it must NOT schedule resume
+        // Preloaded engine never requested playback -> silencing it must NOT schedule resume or trigger periodic pause
+        assertFalse(tracker.shouldSilencerPause(preloaded))
+        assertFalse(tracker.isAlreadyPausedBySilencer(preloaded))
         assertFalse(tracker.onSilencerPaused(preloaded))
         assertEquals(0, tracker.pausedCount())
         assertTrue(tracker.drainEnginesToResume().isEmpty())
 
-        // Feed A requested playback and was paused by silencer -> tracked
+        // Feed A requested playback -> shouldSilencerPause is true until paused, then false (no 500ms pause spam)
         tracker.onPlaybackRequested(feedA)
+        assertTrue(tracker.shouldSilencerPause(feedA))
         assertTrue(tracker.onSilencerPaused(feedA))
+        assertFalse(tracker.shouldSilencerPause(feedA))
+        assertTrue(tracker.isAlreadyPausedBySilencer(feedA))
         assertEquals(1, tracker.pausedCount())
+
+        // If TikTok re-requests playback on Feed A while muted, shouldSilencerPause flips back to true
+        tracker.onPlaybackRequested(feedA)
+        assertTrue(tracker.shouldSilencerPause(feedA))
+        assertTrue(tracker.onSilencerPaused(feedA))
+        assertFalse(tracker.shouldSilencerPause(feedA))
 
         // Host pauses/stops Feed A (e.g., tab switch / scroll) -> must NOT resume later
         tracker.onHostPausedOrStopped(feedA)

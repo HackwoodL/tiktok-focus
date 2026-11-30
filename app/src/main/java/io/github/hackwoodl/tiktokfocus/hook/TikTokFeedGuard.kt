@@ -27,9 +27,13 @@ import io.github.hackwoodl.tiktokfocus.core.model.FloatingPillMode
 import io.github.hackwoodl.tiktokfocus.core.model.GateDecision
 import io.github.hackwoodl.tiktokfocus.core.model.ModuleConfig
 import java.lang.ref.WeakReference
+import java.lang.reflect.Field
+import java.lang.reflect.Method
+import java.lang.reflect.Modifier
 import java.util.Collections
 import java.util.IdentityHashMap
 import java.util.WeakHashMap
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * TikTok home feed guard & single unified config hot-sync coordinator.
@@ -48,11 +52,25 @@ class TikTokFeedGuard(
     private val bottomBarGuard: TikTokBottomBarGuard
 ) {
 
+    private class OptionalField(val field: Field?)
+    private class OptionalMethod(val method: Method?)
+
     private val feedRoots = Collections.newSetFromMap(WeakHashMap<ViewGroup, Boolean>())
     private val excludedRoots = WeakHashMap<ViewGroup, WeakReference<Any>>()
     private val startedNonHomeSafs = Collections.newSetFromMap(WeakHashMap<Any, Boolean>())
     private val mainHandler by lazy { Handler(Looper.getMainLooper()) }
     private val reminderCallbacks = ArrayList<Runnable>()
+    private val wrapperSceneRootFieldCache = ConcurrentHashMap<Class<*>, OptionalField>()
+    private val activityMethodCache = ConcurrentHashMap<String, OptionalMethod>()
+
+    @Volatile private var fragmentBaseClass: Class<*>? = null
+    @Volatile private var fmGetFragmentsMethod: Method? = null
+    @Volatile private var fmGetFragmentsResolved = false
+    @Volatile private var fmStoreField: Field? = null
+    @Volatile private var fmStoreAddedListField: Field? = null
+    @Volatile private var fmStoreResolved = false
+    @Volatile private var rootSceneFragmentField: Field? = null
+    @Volatile private var rootSceneFragmentFieldResolved = false
 
     @Volatile private var mainActivityRef: WeakReference<Activity>? = null
     @Volatile private var activeFeedRootRef: WeakReference<ViewGroup>? = null
@@ -194,13 +212,16 @@ class TikTokFeedGuard(
                 }
             })
 
-            // Runs inside FragmentActivity#onStop BEFORE Fragment#onStop dispatches, so backgrounding
-            // TikTok from a non-home SAF page (e.g., PiP/Live) never looks like returning to Home.
+            // Runs inside FragmentActivity#onStop BEFORE Fragment#onStop and SAFTikTokActivity
+            // sceneLifecycleDispatcher.onStopped() run, so backgrounding TikTok from a non-home
+            // SAF page (e.g., PiP/Live/single video) never looks like returning to Home.
             XposedBridge.hookAllMethods(Activity::class.java, "onStop", object : XC_MethodHook() {
                 override fun beforeHookedMethod(param: MethodHookParam) {
                     try {
                         val act = param.thisObject as? Activity ?: return
-                        if (mainActivityRef?.get() === act) {
+                        if (TikTokFeedMatcher.isMainHostActivityName(act.javaClass.name) &&
+                            (mainActivityRef?.get() == null || mainActivityRef?.get() === act)
+                        ) {
                             isMainActivityForeground = false
                             overlayRenderer.removeFloatingPill()
                         }
@@ -216,6 +237,9 @@ class TikTokFeedGuard(
     private fun installFragmentHooks(classLoader: ClassLoader) {
         for (clazzName in HookAnchors.FRAGMENT_BASE_CLASSES) {
             val fragClass = XposedHelpers.findClassIfExists(clazzName, classLoader) ?: continue
+            if (fragmentBaseClass == null) {
+                fragmentBaseClass = fragClass
+            }
             for (method in HookAnchors.FRAGMENT_LIFECYCLE_METHODS) {
                 val mName = method
                 try {
@@ -248,11 +272,12 @@ class TikTokFeedGuard(
             }
 
             for (teardownMethod in HookAnchors.FRAGMENT_TEARDOWN_METHODS) {
+                val isDestroyView = teardownMethod == "onDestroyView"
                 try {
                     XposedBridge.hookAllMethods(fragClass, teardownMethod, object : XC_MethodHook() {
                         override fun afterHookedMethod(param: MethodHookParam) {
                             try {
-                                onFragmentTeardown(param.thisObject)
+                                onFragmentTeardown(param.thisObject, isDestroyView = isDestroyView)
                             } catch (_: Throwable) {}
                         }
                     })
@@ -332,12 +357,16 @@ class TikTokFeedGuard(
         }
     }
 
-    private fun onFragmentTeardown(fragment: Any?) {
+    private fun onFragmentTeardown(fragment: Any?, isDestroyView: Boolean) {
         if (fragment == null) return
         if (isNonHomeSafFragment(fragment)) {
-            synchronized(startedNonHomeSafs) { startedNonHomeSafs.remove(fragment) }
             val hostAct = fragmentActivityOf(fragment) ?: mainActivityRef?.get()
             if (hostAct != null && !TikTokFeedMatcher.isMainHostActivityName(hostAct.javaClass.name)) return
+            // Only remove from startedNonHomeSafs when actually destroyed or stopped while MainActivity
+            // is foreground (never wipe it on Activity backgrounding!).
+            if (isDestroyView || isMainActivityForeground) {
+                synchronized(startedNonHomeSafs) { startedNonHomeSafs.remove(fragment) }
+            }
             if (!isMainActivityForeground) return
             val topIsHome = resolveLiveTopSafIsHome(hostAct, excludingFragment = fragment)
             val changed = lastTopSafIsHome != topIsHome
@@ -401,6 +430,7 @@ class TikTokFeedGuard(
                 applyForceLockIfRequested()
                 settleIfExpiredUnsettled()
                 refreshAllTrackedRoots(forceMuteCheck = true)
+                schedulePostSwipeAudioSync()
                 if (changed) bottomBarGuard.syncTracked()
             }
             return
@@ -528,6 +558,7 @@ class TikTokFeedGuard(
         if (isResume && TikTokFeedMatcher.isHomeContainerName(fragName)) {
             if (!isHidden && !isTearingDown) {
                 refreshAllTrackedRoots(forceMuteCheck = true)
+                schedulePostSwipeAudioSync()
             }
             return
         }
@@ -605,7 +636,13 @@ class TikTokFeedGuard(
         val occupying = root != null && isViewVisiblyOccupyingScreen(root)
 
         if (root != null) {
-            if (topIsHome && isFeedTab && !isHidden && !isTearingDown) {
+            if (TikTokFocusPolicy.shouldTrackExcludedCandidate(
+                    isHiddenOrAncestorHidden = isHidden,
+                    isRemovingOrDetached = isTearingDown,
+                    topSafIsHome = topIsHome,
+                    isCurrentTabFeedContainer = isFeedTab
+                )
+            ) {
                 // Keep candidate tracked so hasVisibleExcludedRootOnScreen() reflects live screen geometry
                 // across mid-swipe ViewPager animations without polluting non-feed bottom tab transitions.
                 synchronized(excludedRoots) { excludedRoots[root] = WeakReference(fragment) }
@@ -1002,7 +1039,7 @@ class TikTokFeedGuard(
         val wasMasterEnabled = lastAppliedConfigVersion >= 0L && lastMasterEnabled
         lastMasterEnabled = cfg.masterEnabled
         lastAppliedConfigVersion = cfg.configVersion
-        if (cfg.permanentBlockMode) {
+        if (cfg.masterEnabled && cfg.permanentBlockMode) {
             val snap = HostBridgeClient.timerSnapshot
             if (!snap.settled && snap.browseUntilWallMs > 0L) {
                 val reqAt = cfg.forceLockRequestedAtMs.takeIf { it > snap.sessionStartedWallMs }
@@ -1330,42 +1367,213 @@ class TikTokFeedGuard(
         activity: Activity?,
         excludingFragment: Any? = null
     ): Boolean {
-        val snapshots = collectSafFragmentSnapshots(activity, excludingFragment)
+        val navStack = collectNavSceneSnapshots(activity, excludingFragment)
+        // Fast path: live NavigationScene stack already shows a non-home SAF on top.
+        val topNav = navStack.lastOrNull { !it.isHidden && !it.isRemoving && !it.isDetached }
+        if (topNav != null && topNav.isNonHomeSaf) {
+            return false
+        }
+
+        val fmSnapshots = ArrayList<TikTokFocusPolicy.SafFragmentState>()
+        val seen = Collections.newSetFromMap(IdentityHashMap<Any, Boolean>())
+        val inspectedLiveManager = collectFragmentManagerSnapshots(activity, excludingFragment, seen, fmSnapshots)
+
+        if (navStack.isEmpty() && !inspectedLiveManager) {
+            val tracked = synchronized(startedNonHomeSafs) { startedNonHomeSafs.toList() }
+            for (f in tracked) {
+                if (f === excludingFragment || !seen.add(f)) continue
+                fmSnapshots.add(buildSafSnapshot(f, isFromStartedSet = true))
+            }
+        }
         val fallback = if (excludingFragment != null) true else lastTopSafIsHome
-        return TikTokFocusPolicy.resolveTopSafIsHome(snapshots, fallbackIsHome = fallback)
+        return TikTokFocusPolicy.resolveTopSafIsHome(
+            navStackBottomToTop = navStack,
+            fragmentManagerSnapshots = fmSnapshots,
+            fallbackIsHome = fallback
+        )
     }
 
-    private fun collectSafFragmentSnapshots(
+    /**
+     * Reads TikTok's real SAF backstack from MainActivity.getNavigationScene().getSceneList()
+     * (ByteDance NavigationScene -> SAFFragmentRootScene -> SAFTikTokFragment), falling back
+     * to SAFTikTokActivity.getCurrentSafFragment() if getSceneList() is unavailable.
+     */
+    private fun collectNavSceneSnapshots(
         activity: Activity?,
         excludingFragment: Any?
     ): List<TikTokFocusPolicy.SafFragmentState> {
+        if (activity == null || activity.isDestroyed || activity.isFinishing) return emptyList()
         val out = ArrayList<TikTokFocusPolicy.SafFragmentState>()
         val seen = Collections.newSetFromMap(IdentityHashMap<Any, Boolean>())
-        var inspectedLiveManager = false
 
-        if (activity != null && !activity.isDestroyed) {
-            val fm = try {
-                XposedHelpers.callMethod(activity, "getSupportFragmentManager")
+        var sceneListFound = false
+        val navScene = invokeCachedActivityMethod(activity, "getNavigationScene")
+        if (navScene != null) {
+            val sceneList = try {
+                XposedHelpers.callMethod(navScene, "getSceneList") as? List<*>
             } catch (_: Throwable) {
                 null
             }
-            if (fm != null) {
-                val rootList = fragmentListOf(fm)
-                if (rootList != null) {
-                    inspectedLiveManager = true
-                    collectSafFromFragmentList(rootList, excludingFragment, seen, out, depth = 0)
+            if (!sceneList.isNullOrEmpty()) {
+                sceneListFound = true
+                for (scene in sceneList) {
+                    if (scene == null) continue
+                    val rootScene = unwrapSafRootScene(scene) ?: continue
+                    val frag = extractFragmentFromSafRootScene(rootScene) ?: continue
+                    if (frag === excludingFragment || !seen.add(frag)) continue
+                    out.add(buildSafSnapshot(frag, isFromStartedSet = false, treatUnknownAsNonHomeSaf = true))
                 }
             }
         }
 
-        if (!inspectedLiveManager) {
-            val tracked = synchronized(startedNonHomeSafs) { startedNonHomeSafs.toList() }
-            for (f in tracked) {
-                if (f === excludingFragment || !seen.add(f)) continue
-                out.add(buildSafSnapshot(f, isFromStartedSet = true))
+        if (out.isEmpty() && !sceneListFound) {
+            val curSaf = invokeCachedActivityMethod(activity, "getCurrentSafFragment")
+            if (curSaf != null && curSaf !== excludingFragment && isFragmentInstance(curSaf)) {
+                out.add(buildSafSnapshot(curSaf, isFromStartedSet = false, treatUnknownAsNonHomeSaf = true))
             }
         }
         return out
+    }
+
+    private fun collectFragmentManagerSnapshots(
+        activity: Activity?,
+        excludingFragment: Any?,
+        seenFragments: MutableSet<Any>,
+        out: MutableList<TikTokFocusPolicy.SafFragmentState>
+    ): Boolean {
+        if (activity == null || activity.isDestroyed || activity.isFinishing) return false
+        var inspectedLiveManager = false
+        val seenManagers = Collections.newSetFromMap(IdentityHashMap<Any, Boolean>())
+        for (methodName in listOf("getOriginSupportFragmentManager", "getSupportFragmentManager")) {
+            val fm = invokeCachedActivityMethod(activity, methodName) ?: continue
+            if (!seenManagers.add(fm)) continue
+            val rootList = fragmentListOf(fm) ?: continue
+            inspectedLiveManager = true
+            collectSafFromFragmentList(rootList, excludingFragment, seenFragments, out, depth = 0)
+        }
+        return inspectedLiveManager
+    }
+
+    private fun unwrapSafRootScene(scene: Any): Any? {
+        if (scene.javaClass.name == HookAnchors.SAF_ROOT_SCENE_CLASS) return scene
+        val cls = scene.javaClass
+        val cached = wrapperSceneRootFieldCache[cls]
+        val field = if (cached != null) {
+            cached.field
+        } else {
+            var found: Field? = null
+            var cur: Class<*>? = cls
+            var guard = 0
+            while (cur != null && cur != Any::class.java && guard < 8) {
+                guard++
+                found = cur.declaredFields.firstOrNull { f ->
+                    !Modifier.isStatic(f.modifiers) && f.type.name == HookAnchors.SAF_ROOT_SCENE_CLASS
+                }
+                if (found != null) {
+                    try { found.isAccessible = true } catch (_: Throwable) {}
+                    break
+                }
+                cur = cur.superclass
+            }
+            wrapperSceneRootFieldCache[cls] = OptionalField(found)
+            found
+        }
+        return try {
+            field?.get(scene)
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private fun extractFragmentFromSafRootScene(rootScene: Any): Any? {
+        val cachedField = rootSceneFragmentField
+        if (cachedField != null) {
+            val value = try { cachedField.get(rootScene) } catch (_: Throwable) { null }
+            if (value != null && isFragmentInstance(value)) return value
+        }
+        if (!rootSceneFragmentFieldResolved) {
+            val detected = try {
+                var hit: Field? = null
+                for (f in rootScene.javaClass.declaredFields) {
+                    if (Modifier.isStatic(f.modifiers) || f.type.isPrimitive) continue
+                    try {
+                        f.isAccessible = true
+                        val v = f.get(rootScene)
+                        if (v != null && isFragmentInstance(v)) {
+                            hit = f
+                            break
+                        }
+                    } catch (_: Throwable) {}
+                }
+                hit
+            } catch (_: Throwable) {
+                null
+            }
+            if (detected != null) {
+                rootSceneFragmentField = detected
+                rootSceneFragmentFieldResolved = true
+                return try { detected.get(rootScene) } catch (_: Throwable) { null }
+            }
+        }
+        // Fallback: read the scene's own FragmentManager if its fragment field is not yet resolved.
+        val fm = try {
+            XposedHelpers.callMethod(rootScene, "getFragmentManager")
+        } catch (_: Throwable) {
+            null
+        } ?: return null
+        val list = fragmentListOf(fm) ?: return null
+        var firstFrag: Any? = null
+        for (item in list) {
+            if (item == null || !isFragmentInstance(item)) continue
+            val name = item.javaClass.name
+            if (TikTokFeedMatcher.isMainRootFragmentName(name) || isNonHomeSafFragment(item)) {
+                return item
+            }
+            if (firstFrag == null) firstFrag = item
+        }
+        return firstFrag
+    }
+
+    private fun isFragmentInstance(obj: Any): Boolean {
+        val base = fragmentBaseClass
+        if (base != null) return base.isInstance(obj)
+        var cls: Class<*>? = obj.javaClass
+        var guard = 0
+        while (cls != null && guard < 12) {
+            guard++
+            if (cls.name == "androidx.fragment.app.Fragment") return true
+            cls = cls.superclass
+        }
+        return false
+    }
+
+    private fun invokeCachedActivityMethod(activity: Activity, methodName: String): Any? {
+        val key = "${activity.javaClass.name}#$methodName"
+        val cached = activityMethodCache[key]
+        val method = if (cached != null) {
+            cached.method
+        } else {
+            var found: Method? = null
+            var cur: Class<*>? = activity.javaClass
+            var guard = 0
+            while (cur != null && cur != Any::class.java && guard < 16) {
+                guard++
+                try {
+                    found = cur.getDeclaredMethod(methodName)
+                    found.isAccessible = true
+                    break
+                } catch (_: Throwable) {
+                    cur = cur.superclass
+                }
+            }
+            activityMethodCache[key] = OptionalMethod(found)
+            found
+        } ?: return null
+        return try {
+            method.invoke(activity)
+        } catch (_: Throwable) {
+            null
+        }
     }
 
     private fun collectSafFromFragmentList(
@@ -1403,10 +1611,17 @@ class TikTokFeedGuard(
         }
     }
 
-    private fun buildSafSnapshot(f: Any, isFromStartedSet: Boolean): TikTokFocusPolicy.SafFragmentState {
+    private fun buildSafSnapshot(
+        f: Any,
+        isFromStartedSet: Boolean,
+        treatUnknownAsNonHomeSaf: Boolean = false
+    ): TikTokFocusPolicy.SafFragmentState {
         val name = f.javaClass.name
         val isMainRoot = TikTokFeedMatcher.isMainRootFragmentName(name)
-        val isNonHomeSaf = !isMainRoot && isNonHomeSafFragment(f)
+        val isNonHomeSaf = !isMainRoot && (
+            isNonHomeSafFragment(f) ||
+                (treatUnknownAsNonHomeSaf && !TikTokFeedMatcher.isContainerDenied(name))
+            )
         val isAdded = fragmentBooleanOf(f, "isAdded", defaultVal = true)
         val isHidden = isFragmentHiddenIncludingAncestors(f)
         val isRemoving = fragmentBooleanOf(f, "isRemoving", defaultVal = false)
@@ -1423,10 +1638,92 @@ class TikTokFeedGuard(
         )
     }
 
-    private fun fragmentListOf(fm: Any): List<*>? = try {
-        XposedHelpers.callMethod(fm, "getFragments") as? List<*>
-    } catch (_: Throwable) {
-        null
+    /**
+     * Resolves FragmentManager#getFragments() resiliently across both unobfuscated builds and
+     * TikTok v47.9.3 DEX where getFragments() is obfuscated (the unique zero-arg List-returning
+     * method on androidx.fragment.app.FragmentManager), with an mFragmentStore field fallback.
+     */
+    private fun fragmentListOf(fm: Any): List<*>? {
+        if (!fmGetFragmentsResolved) {
+            fmGetFragmentsResolved = true
+            fmGetFragmentsMethod = resolveFragmentManagerGetFragments(fm.javaClass)
+        }
+        val method = fmGetFragmentsMethod
+        if (method != null) {
+            val res = try {
+                method.invoke(fm) as? List<*>
+            } catch (_: Throwable) {
+                null
+            }
+            if (res != null) return res
+        }
+        return readFragmentsFromStore(fm)
+    }
+
+    private fun resolveFragmentManagerGetFragments(fmClass: Class<*>): Method? {
+        var cur: Class<*>? = fmClass
+        var guard = 0
+        while (cur != null && cur != Any::class.java && guard < 8) {
+            guard++
+            // 1. Standard unobfuscated getFragments()
+            try {
+                val m = cur.getDeclaredMethod("getFragments")
+                if (!Modifier.isStatic(m.modifiers) && List::class.java.isAssignableFrom(m.returnType)) {
+                    m.isAccessible = true
+                    return m
+                }
+            } catch (_: Throwable) {}
+            // 2. Signature-resolved unique 0-arg List-returning method (e.g., LJJLIIIJLLLLLLLZ in TikTok v47.9.3)
+            val candidates = cur.declaredMethods.filter { m ->
+                !Modifier.isStatic(m.modifiers) &&
+                    !Modifier.isAbstract(m.modifiers) &&
+                    !m.isSynthetic &&
+                    !m.isBridge &&
+                    m.parameterTypes.isEmpty() &&
+                    m.returnType == List::class.java
+            }
+            if (candidates.size == 1) {
+                return candidates[0].apply { isAccessible = true }
+            }
+            cur = cur.superclass
+        }
+        return null
+    }
+
+    private fun readFragmentsFromStore(fm: Any): List<*>? {
+        if (!fmStoreResolved) {
+            fmStoreResolved = true
+            var cur: Class<*>? = fm.javaClass
+            var guard = 0
+            while (cur != null && cur != Any::class.java && guard < 8) {
+                guard++
+                try {
+                    val f = cur.getDeclaredField("mFragmentStore")
+                    f.isAccessible = true
+                    fmStoreField = f
+                    val storeObj = f.get(fm)
+                    if (storeObj != null) {
+                        val listField = storeObj.javaClass.declaredFields.firstOrNull { sf ->
+                            !Modifier.isStatic(sf.modifiers) && ArrayList::class.java.isAssignableFrom(sf.type)
+                        }
+                        listField?.isAccessible = true
+                        fmStoreAddedListField = listField
+                    }
+                    break
+                } catch (_: Throwable) {
+                    cur = cur.superclass
+                }
+            }
+        }
+        val sf = fmStoreField ?: return null
+        val lf = fmStoreAddedListField ?: return null
+        return try {
+            val storeObj = sf.get(fm) ?: return null
+            val raw = lf.get(storeObj) as? List<*> ?: return null
+            synchronized(raw) { ArrayList(raw) }
+        } catch (_: Throwable) {
+            null
+        }
     }
 
     private fun hasHomeContainerAncestor(startParent: Any?): Boolean {
