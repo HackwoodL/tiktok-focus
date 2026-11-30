@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">TikTokFocus</string>
+    <string name="xposed_description">Pure-black AMOLED shield and focus-gated mute for TikTok home feeds (For You, Following, Friends, Shop, LIVE, STEM, Explore), keeping Search, Inbox, Profile, and single video playback usable. Includes timed breaks, cooldown lock, permanent block mode, and bottom-bar cleanup.</string>
+</resources>

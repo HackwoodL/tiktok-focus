@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">TikTok 自律</string>
+    <string name="xposed_description">纯黑 AMOLED 遮罩与静音屏蔽 TikTok 首页被动信息流（推荐、关注、朋友、商城、直播、STEM 与探索频道），完整保留搜索、收件箱、个人主页与单个视频播放；支持限时放风、冷静期锁定、永久屏蔽模式与底栏精简。</string>
+</resources>
