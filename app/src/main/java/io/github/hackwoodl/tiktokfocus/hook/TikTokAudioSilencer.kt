@@ -30,11 +30,13 @@ class TikTokAudioSilencer {
 
     private val handleLock = Any()
     private val activeTtHandles = HashSet<Long>()
+    private val savedAudioVolumes = HashMap<Long, Float>()
     private val engines = Collections.newSetFromMap(WeakHashMap<Any, Boolean>())
     private val audioTracks = Collections.newSetFromMap(WeakHashMap<AudioTrack, Boolean>())
 
     @Volatile private var ttSetIntValueMethod: Method? = null
     @Volatile private var ttSetVolumeMethod: Method? = null
+    @Volatile private var ttSetAudioVolumeMethod: Method? = null
     @Volatile private var engineSetVolumeMethod: Method? = null
     @Volatile private var lastEnforceMono = 0L
 
@@ -76,6 +78,11 @@ class TikTokAudioSilencer {
                     it.parameterTypes.contentEquals(arrayOf(Long::class.javaPrimitiveType, Float::class.javaPrimitiveType, Float::class.javaPrimitiveType))
             }?.apply { isAccessible = true }
 
+            ttSetAudioVolumeMethod = clazz.declaredMethods.firstOrNull {
+                it.name == "_setAudioVolume" &&
+                    it.parameterTypes.contentEquals(arrayOf(Long::class.javaPrimitiveType, Float::class.javaPrimitiveType))
+            }?.apply { isAccessible = true }
+
             // Track handles & pre-mute BEFORE _prepare / _start plays frame 0 (zero cold-start leak)
             for (mName in listOf("_prepare", "_start")) {
                 try {
@@ -105,17 +112,20 @@ class TikTokAudioSilencer {
                 } catch (_: Throwable) {}
             }
 
-            // Remove handle BEFORE native _release frees C++ TTPlayer memory
-            try {
-                XposedBridge.hookAllMethods(clazz, "_release", object : XC_MethodHook() {
-                    override fun beforeHookedMethod(param: MethodHookParam) {
-                        val handle = (param.args?.firstOrNull() as? Long) ?: return
-                        synchronized(handleLock) {
-                            activeTtHandles.remove(handle)
+            // Remove handle BEFORE native _release / _close / _prevClose tears down C++ TTPlayer state
+            for (closeName in listOf("_release", "_close", "_prevClose")) {
+                try {
+                    XposedBridge.hookAllMethods(clazz, closeName, object : XC_MethodHook() {
+                        override fun beforeHookedMethod(param: MethodHookParam) {
+                            val handle = (param.args?.firstOrNull() as? Long) ?: return
+                            synchronized(handleLock) {
+                                activeTtHandles.remove(handle)
+                                savedAudioVolumes.remove(handle)
+                            }
                         }
-                    }
-                })
-            } catch (_: Throwable) {}
+                    })
+                } catch (_: Throwable) {}
+            }
 
             // Intercept unmute via _setIntValue(handle, 12, 0) while muted (no lock acquired to prevent re-entrancy)
             try {
@@ -125,6 +135,26 @@ class TikTokAudioSilencer {
                         val args = param.args ?: return
                         if (args.size >= 3 && args[1] == HookAnchors.TT_PLAYER_OPTION_IS_MUTE && args[2] == 0) {
                             args[2] = 1
+                        }
+                    }
+                })
+            } catch (_: Throwable) {}
+
+            // Intercept batched unmute via _setIntValueArray(handle, keys[], values[]) while muted
+            try {
+                XposedBridge.hookAllMethods(clazz, "_setIntValueArray", object : XC_MethodHook() {
+                    override fun beforeHookedMethod(param: MethodHookParam) {
+                        if (!muted) return
+                        val args = param.args ?: return
+                        if (args.size >= 3) {
+                            val keys = args[1] as? IntArray ?: return
+                            val values = args[2] as? IntArray ?: return
+                            val count = minOf(keys.size, values.size)
+                            for (i in 0 until count) {
+                                if (keys[i] == HookAnchors.TT_PLAYER_OPTION_IS_MUTE && values[i] == 0) {
+                                    values[i] = 1
+                                }
+                            }
                         }
                     }
                 })
@@ -143,13 +173,20 @@ class TikTokAudioSilencer {
                 })
             } catch (_: Throwable) {}
 
-            // Intercept _setAudioVolume(handle, vol) while muted
+            // Intercept _setAudioVolume(handle, vol) while muted and remember original volume for clean restoration
             try {
                 XposedBridge.hookAllMethods(clazz, "_setAudioVolume", object : XC_MethodHook() {
                     override fun beforeHookedMethod(param: MethodHookParam) {
                         if (!muted) return
                         val args = param.args ?: return
-                        if (args.size >= 2 && args[1] is Float) {
+                        if (args.size >= 2) {
+                            val handle = args[0] as? Long ?: 0L
+                            val vol = args[1] as? Float ?: return
+                            if (handle != 0L && vol > 0f) {
+                                synchronized(handleLock) {
+                                    savedAudioVolumes[handle] = vol
+                                }
+                            }
                             args[1] = 0f
                         }
                     }
@@ -203,6 +240,7 @@ class TikTokAudioSilencer {
             } catch (_: Throwable) {}
 
             for (m in HookAnchors.TT_VIDEO_ENGINE_CAPTURE_METHODS) {
+                val shouldPauseAfter = m in HookAnchors.TT_VIDEO_ENGINE_PLAYBACK_START_METHODS
                 try {
                     XposedBridge.hookAllMethods(clazz, m, object : XC_MethodHook() {
                         override fun beforeHookedMethod(param: MethodHookParam) {
@@ -213,7 +251,7 @@ class TikTokAudioSilencer {
 
                         override fun afterHookedMethod(param: MethodHookParam) {
                             val e = param.thisObject ?: return
-                            if (muted) silenceEngine(e, pause = false)
+                            if (muted) silenceEngine(e, pause = shouldPauseAfter)
                         }
                     })
                 } catch (_: Throwable) {}
@@ -316,6 +354,14 @@ class TikTokAudioSilencer {
             val vol = if (mute) 0f else 1f
             ttSetVolumeMethod?.invoke(null, handle, vol, vol)
         } catch (_: Throwable) {}
+        if (!mute) {
+            val savedVol = savedAudioVolumes.remove(handle)
+            if (savedVol != null && savedVol > 0f) {
+                try {
+                    ttSetAudioVolumeMethod?.invoke(null, handle, savedVol)
+                } catch (_: Throwable) {}
+            }
+        }
     }
 
     private fun silenceEngine(engine: Any, pause: Boolean) {

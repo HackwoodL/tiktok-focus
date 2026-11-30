@@ -64,11 +64,12 @@ object HostBridgeClient {
     }
 
     fun attachContext(ctx: Context?) {
-        if (ctx == null) return
+        if (ctx == null || appContext != null) return
         val app = ctx.applicationContext ?: ctx
-        if (appContext == null) {
-            appContext = app
+        synchronized(this) {
+            if (appContext != null) return
             loadTimerFromHostPrefs(app)
+            appContext = app
             refreshConfigIfNeeded(force = true)
             reportHeartbeatIfDue(force = true)
         }

@@ -7,12 +7,17 @@ package io.github.hackwoodl.tiktokfocus.hook
 object HookAnchors {
     val FRAGMENT_BASE_CLASSES = listOf("androidx.fragment.app.Fragment")
     val FRAGMENT_LIFECYCLE_METHODS = listOf("onResume", "onViewCreated")
+    val SAF_FRAGMENT_BASE_CLASSES = setOf(
+        "androidx.fragment.app.SAFTikTokFragment",
+        "androidx.fragment.app.SAFBaseFragment"
+    )
 
     // Verified ByteDance player classes in TikTok v47.9.3 DEX
     const val TT_PLAYER_CLASS = "com.ss.ttm.player.TTPlayer"
     const val TT_PLAYER_OPTION_IS_MUTE = 12 // verified via TTPlayerClient -> TTPlayer._setIntValue(handle, 12, 1/0)
     const val TT_VIDEO_ENGINE_CLASS = "com.ss.ttvideoengine.TTVideoEngine"
     val TT_VIDEO_ENGINE_CAPTURE_METHODS = listOf("play", "start", "prepare", "setSurface")
+    val TT_VIDEO_ENGINE_PLAYBACK_START_METHODS = setOf("play", "start")
 
     // Verified bottom bar & tab host classes in TikTok v47.9.3 DEX
     const val BOTTOM_TAB_NODE_CLASS = "com.ss.android.ugc.aweme.hometab.base.BottomTabNode"

@@ -2,11 +2,13 @@ package io.github.hackwoodl.tiktokfocus.ipc
 
 import android.content.ContentProvider
 import android.content.ContentValues
+import android.content.res.Resources
 import android.database.Cursor
 import android.net.Uri
 import android.os.Bundle
 import io.github.hackwoodl.tiktokfocus.core.model.AppLanguage
 import io.github.hackwoodl.tiktokfocus.core.model.HeartbeatInfo
+import java.util.Locale
 
 /**
  * Bidirectional Binder IPC bridge for config hot-sync and local self-discipline stats.
@@ -17,18 +19,28 @@ class BridgeProvider : ContentProvider() {
 
     override fun onCreate(): Boolean = true
 
+    private fun currentSystemIsEnglish(): Boolean {
+        val locale = try {
+            val locales = Resources.getSystem().configuration.locales
+            if (!locales.isEmpty) locales.get(0) ?: Locale.getDefault() else Locale.getDefault()
+        } catch (_: Throwable) {
+            Locale.getDefault()
+        }
+        return AppLanguage.SYSTEM.resolveIsEnglish(locale)
+    }
+
     override fun call(method: String, arg: String?, extras: Bundle?): Bundle? {
         val s = store ?: return null
         val now = System.currentTimeMillis()
         return when (method) {
             BridgeContract.METHOD_GET_CONFIG -> {
                 BridgeContract.configToBundle(s.readConfig()).apply {
-                    putBoolean(BridgeContract.KEY_SYSTEM_IS_ENGLISH, AppLanguage.SYSTEM.resolveIsEnglish())
+                    putBoolean(BridgeContract.KEY_SYSTEM_IS_ENGLISH, currentSystemIsEnglish())
                 }
             }
             BridgeContract.METHOD_GET_VERSION -> Bundle().apply {
                 putLong(BridgeContract.KEY_CONFIG_VERSION, s.readConfigVersion())
-                putBoolean(BridgeContract.KEY_SYSTEM_IS_ENGLISH, AppLanguage.SYSTEM.resolveIsEnglish())
+                putBoolean(BridgeContract.KEY_SYSTEM_IS_ENGLISH, currentSystemIsEnglish())
             }
             BridgeContract.METHOD_GET_TODAY_USAGE -> {
                 BridgeContract.usageToBundle(s.readTodayUsage(now))

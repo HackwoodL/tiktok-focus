@@ -62,10 +62,15 @@ class TikTokOverlayRenderer(
                     return c
                 }
             }
+            // Only use parent if it is a dedicated single-child wrapper for root (never escape into shared chrome)
             val parent = root.parent as? ViewGroup
             if (parent != null) {
                 val pcn = parent.javaClass.name.lowercase()
-                if (!pcn.contains("viewpager") && (
+                val onlyRootAndOverlay = (0 until parent.childCount).all { idx ->
+                    val ch = parent.getChildAt(idx)
+                    ch === root || ch?.tag == HookAnchors.OVERLAY_TAG
+                }
+                if (onlyRootAndOverlay && !pcn.contains("viewpager") && (
                         pcn.contains("framelayout") || pcn.contains("relativelayout") ||
                         pcn.contains("constraintlayout") || pcn.contains("coordinatorlayout")
                     )

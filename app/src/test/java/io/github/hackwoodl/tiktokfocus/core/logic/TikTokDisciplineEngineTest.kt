@@ -290,6 +290,18 @@ class TikTokDisciplineEngineTest {
             TikTokFeedMatcher.classify("com.ss.android.ugc.aweme.series.feed.tab.v2.DramaPicksFragment")
         )
         assertEquals(
+            TikTokFeedMatcher.MatchResult.Feed("feed_series", "Series"),
+            TikTokFeedMatcher.classify("com.ss.android.ugc.aweme.series.feed.tab.AiDramaHomeTabFragment")
+        )
+        assertEquals(
+            TikTokFeedMatcher.MatchResult.Feed("feed_series", "Series"),
+            TikTokFeedMatcher.classify("com.ss.android.ugc.aweme.series.feed.tab.SeriesHomeTabFragment")
+        )
+        assertEquals(
+            TikTokFeedMatcher.MatchResult.Feed("feed_popular", "Popular"),
+            TikTokFeedMatcher.classify("com.ss.android.ugc.aweme.popularfeed.ui.FeedPopularFragment")
+        )
+        assertEquals(
             TikTokFeedMatcher.MatchResult.Feed("feed_nearby", "Nearby"),
             TikTokFeedMatcher.classify("com.ss.android.ugc.nearby.container.NearbyFragment")
         )
@@ -304,16 +316,74 @@ class TikTokDisciplineEngineTest {
             TikTokFeedMatcher.classify("com.ss.android.ugc.aweme.newfeed.FutureTabFragment", isUnderHomeContainer = false, hasVideoMarker = true)
         )
 
-        // Active screens MUST be Excluded (100% preserved, immediately unmutes audio)
-        assertEquals(TikTokFeedMatcher.MatchResult.Excluded, TikTokFeedMatcher.classify("com.ss.android.ugc.feed.platform.fragment.detail.DetailComponentFragment"))
-        assertEquals(TikTokFeedMatcher.MatchResult.Excluded, TikTokFeedMatcher.classify("com.ss.android.ugc.aweme.inbox.InboxShellFragment"))
-        assertEquals(TikTokFeedMatcher.MatchResult.Excluded, TikTokFeedMatcher.classify("com.ss.android.ugc.aweme.inbox.BaseInboxFragment"))
-        assertEquals(TikTokFeedMatcher.MatchResult.Excluded, TikTokFeedMatcher.classify("com.ss.android.ugc.profile.business.profile.ui.v2.I18nMyProfileFragment"))
-        assertEquals(TikTokFeedMatcher.MatchResult.Excluded, TikTokFeedMatcher.classify("com.ss.android.ugc.aweme.im.sdk.chat.ui.singleactivity.ChatRootFragment"))
-        assertEquals(TikTokFeedMatcher.MatchResult.Excluded, TikTokFeedMatcher.classify("com.ss.android.ugc.aweme.inbox.search.InboxSearchFragment"))
-        assertEquals(TikTokFeedMatcher.MatchResult.Excluded, TikTokFeedMatcher.classify("com.ss.android.ugc.aweme.live.LivePlayRootFragment"))
-        assertEquals(TikTokFeedMatcher.MatchResult.Excluded, TikTokFeedMatcher.classify("com.ss.android.ugc.aweme.live.root.tab.room.LiveRoomPageFragment"))
-        assertEquals(TikTokFeedMatcher.MatchResult.Excluded, TikTokFeedMatcher.classify("com.ss.android.ugc.aweme.feed.landscape.LandscapeFeedFragment"))
+        // Active screens & SAF roots MUST be Excluded (100% preserved, immediately unmutes audio)
+        val excludedScreens = listOf(
+            "com.ss.android.ugc.feed.platform.fragment.detail.DetailComponentFragment",
+            "com.ss.android.ugc.aweme.detail.ui.saf.DetailSafRootFragment",
+            "com.ss.android.ugc.aweme.detail.ui.saf.WithoutShellDetailSafRootFragment",
+            "com.ss.android.ugc.aweme.search.pages.core.ui.fragment.SearchRootFragment",
+            "com.ss.android.ugc.aweme.inbox.InboxShellFragment",
+            "com.ss.android.ugc.aweme.inbox.BaseInboxFragment",
+            "com.ss.android.ugc.profile.business.profile.ui.v2.I18nMyProfileFragment",
+            "com.ss.android.ugc.profile.business.ur.ui.UserProfileSafeFragment",
+            "com.ss.android.ugc.aweme.im.sdk.chat.ui.singleactivity.ChatRootFragment",
+            "com.ss.android.ugc.aweme.inbox.search.InboxSearchFragment",
+            "com.ss.android.ugc.aweme.live.LivePlayRootFragment",
+            "com.ss.android.ugc.aweme.live.root.tab.room.LiveRoomPageFragment",
+            "com.ss.android.ugc.aweme.feed.landscape.LandscapeFeedFragment",
+            "com.ss.android.ugc.aweme.spark.SparkSAFFragment",
+            "com.ss.android.ugc.aweme.favorites.business.video.FavoriteVideoTabRootFragment",
+            "com.ss.android.ugc.aweme.series.innerfeed.activity.SeriesInnerFeedSafRootFragment",
+            "com.ss.android.ugc.aweme.series.innerfeed.fragment.SeriesInnerFeedFragment",
+            "com.ss.android.ugc.aweme.mix.videodetail.MixVideoDetailSafRootFragment",
+            "com.ss.android.ugc.aweme.music.ui.MusicDetailRootFragment",
+            "com.ss.android.ugc.aweme.ui.fragment.PostModeDetailRootFragment"
+        )
+        for (cls in excludedScreens) {
+            assertEquals("Expected Excluded for $cls", TikTokFeedMatcher.MatchResult.Excluded, TikTokFeedMatcher.classify(cls))
+        }
+    }
+
+    @Test
+    fun safRootDetectionAndFollowingSwipeFocusWorkAccurately() {
+        // MainRootFragment & MainRootFragmentBase are home SAF containers, never non-home SAF roots
+        assertTrue(TikTokFeedMatcher.isMainRootFragmentName("com.ss.android.ugc.aweme.main.MainRootFragment"))
+        assertTrue(TikTokFeedMatcher.isMainRootFragmentName("com.ss.android.ugc.aweme.main.MainRootFragmentBase"))
+        assertFalse(TikTokFeedMatcher.isNonHomeSafRootName("com.ss.android.ugc.aweme.main.MainRootFragment"))
+        assertFalse(TikTokFeedMatcher.isNonHomeSafRootName("com.ss.android.ugc.aweme.main.MainRootFragmentBase"))
+        // Feed child fragment ending with RootFragment (extends AbsFragment, not SAFTikTokFragment) must NOT be misclassified
+        assertFalse(TikTokFeedMatcher.isNonHomeSafRootName("com.ss.android.ugc.aweme.feed.title.TitlePanelRootFragment"))
+
+        // Non-home SAF root pages inside MainActivity MUST be detected
+        val nonHomeSafRoots = listOf(
+            "com.ss.android.ugc.aweme.detail.ui.saf.DetailSafRootFragment",
+            "com.ss.android.ugc.aweme.detail.ui.saf.WithoutShellDetailSafRootFragment",
+            "com.ss.android.ugc.aweme.search.pages.core.ui.fragment.SearchRootFragment",
+            "com.ss.android.ugc.aweme.im.sdk.chat.ui.singleactivity.ChatRootFragment",
+            "com.ss.android.ugc.aweme.live.LivePlayRootFragment",
+            "com.ss.android.ugc.aweme.spark.SparkSAFFragment",
+            "com.ss.android.ugc.profile.business.ur.ui.UserProfileSafeFragment",
+            "com.ss.android.ugc.aweme.favorites.business.video.FavoriteVideoTabRootFragment",
+            "com.ss.android.ugc.aweme.series.innerfeed.activity.SeriesInnerFeedSafRootFragment",
+            "com.ss.android.ugc.aweme.music.ui.MusicDetailRootFragment",
+            "com.ss.android.ugc.aweme.ui.fragment.PostModeDetailRootFragment"
+        )
+        for (cls in nonHomeSafRoots) {
+            assertTrue("Expected non-home SAF root for $cls", TikTokFeedMatcher.isNonHomeSafRootName(cls))
+        }
+
+        // Mid-swipe ViewPager dual visibility: For You (540px) & Following (540px) both on screen
+        assertTrue(TikTokFeedMatcher.shouldTreatFollowingAsFocused(540, 540, activeRootIsFollow = true))
+        assertFalse(TikTokFeedMatcher.shouldTreatFollowingAsFocused(540, 540, activeRootIsFollow = false))
+        assertTrue(TikTokFeedMatcher.shouldTreatFollowingAsFocused(700, 380, activeRootIsFollow = null))
+        assertFalse(TikTokFeedMatcher.shouldTreatFollowingAsFocused(380, 700, activeRootIsFollow = null))
+        // Settled single-page visibility
+        assertTrue(TikTokFeedMatcher.shouldTreatFollowingAsFocused(1080, 0, activeRootIsFollow = false))
+        assertFalse(TikTokFeedMatcher.shouldTreatFollowingAsFocused(0, 1080, activeRootIsFollow = true))
+        // Fallback when neither root has measured width yet
+        assertTrue(TikTokFeedMatcher.shouldTreatFollowingAsFocused(0, 0, activeRootIsFollow = true))
+        assertFalse(TikTokFeedMatcher.shouldTreatFollowingAsFocused(0, 0, activeRootIsFollow = false))
+        assertFalse(TikTokFeedMatcher.shouldTreatFollowingAsFocused(0, 0, activeRootIsFollow = null))
     }
 
     @Test

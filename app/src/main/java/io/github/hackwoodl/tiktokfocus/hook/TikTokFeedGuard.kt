@@ -53,8 +53,13 @@ class TikTokFeedGuard(
     @Volatile private var mainActivityRef: WeakReference<Activity>? = null
     @Volatile private var activeFeedRootRef: WeakReference<ViewGroup>? = null
     @Volatile private var isMainActivityForeground: Boolean = false
+    @Volatile private var lastTopSafIsHome: Boolean = true
     @Volatile private var scheduledForBrowseUntil = 0L
     @Volatile private var lastAppliedConfigVersion = -1L
+
+    private val postSwipeAudioSyncRunnable = Runnable {
+        syncAudioFocusState(force = false)
+    }
 
     private val overlayRenderer: TikTokOverlayRenderer by lazy {
         TikTokOverlayRenderer(
@@ -85,7 +90,7 @@ class TikTokFeedGuard(
             val inLastMinute = left <= ModuleConfig.LAST_MINUTE_PILL_SECONDS * 1000L
             val inFinalWarning = left <= ModuleConfig.FINAL_WARNING_SECONDS * 1000L
             val onFeedTab = bottomBarGuard.isCurrentTabFeedContainer(mainActivityRef?.get())
-            val shouldShowPill = isMainActivityForeground && onFeedTab && when (cfg.floatingPillMode) {
+            val shouldShowPill = isMainActivityForeground && lastTopSafIsHome && onFeedTab && when (cfg.floatingPillMode) {
                 FloatingPillMode.ALWAYS -> true
                 FloatingPillMode.LAST_MINUTE -> inLastMinute
                 FloatingPillMode.OFF -> false
@@ -123,7 +128,10 @@ class TikTokFeedGuard(
                         val act = param.thisObject as? Activity ?: return
                         if (!TikTokFeedMatcher.isMainHostActivityName(act.javaClass.name)) return
                         HostBridgeClient.attachContext(act)
+                        applyForceLockIfRequested()
+                        settleIfExpiredUnsettled()
                         isMainActivityForeground = true
+                        lastTopSafIsHome = true
                         mainActivityRef = WeakReference(act)
                         syncAudioFocusState(force = true)
                     } catch (_: Throwable) {}
@@ -136,6 +144,8 @@ class TikTokFeedGuard(
                         val act = param.thisObject as? Activity ?: return
                         if (TikTokFeedMatcher.isMainHostActivityName(act.javaClass.name)) {
                             HostBridgeClient.attachContext(act)
+                            applyForceLockIfRequested()
+                            settleIfExpiredUnsettled()
                             isMainActivityForeground = true
                             mainActivityRef = WeakReference(act)
                             syncAudioFocusState(force = false)
@@ -200,6 +210,19 @@ class TikTokFeedGuard(
             }
 
             try {
+                XposedBridge.hookAllMethods(fragClass, "onStart", object : XC_MethodHook() {
+                    override fun afterHookedMethod(param: MethodHookParam) {
+                        try {
+                            onFragmentStart(param.thisObject)
+                        } catch (_: Throwable) {}
+                    }
+                })
+                XLog.i("已挂 Fragment Hook: $clazzName#onStart")
+            } catch (t: Throwable) {
+                XLog.d("挂载 $clazzName#onStart 失败: ${t.message}")
+            }
+
+            try {
                 XposedBridge.hookAllMethods(fragClass, "onHiddenChanged", object : XC_MethodHook() {
                     override fun afterHookedMethod(param: MethodHookParam) {
                         try {
@@ -218,9 +241,7 @@ class TikTokFeedGuard(
                     override fun afterHookedMethod(param: MethodHookParam) {
                         try {
                             val isVisible = param.args?.firstOrNull() as? Boolean ?: return
-                            if (isVisible) {
-                                onFragmentVisibilityChanged(param.thisObject, visible = true, source = "setUserVisibleHint")
-                            }
+                            onFragmentVisibilityChanged(param.thisObject, visible = isVisible, source = "setUserVisibleHint")
                         } catch (_: Throwable) {}
                     }
                 })
@@ -248,6 +269,21 @@ class TikTokFeedGuard(
         }
     }
 
+    private fun onFragmentStart(fragment: Any?) {
+        if (fragment == null) return
+        val hostAct = fragmentActivityOf(fragment)
+        if (hostAct != null && !TikTokFeedMatcher.isMainHostActivityName(hostAct.javaClass.name)) {
+            audioSilencer.setMuted(false, force = true)
+            overlayRenderer.removeFloatingPill()
+            return
+        }
+        if (isNonHomeSafFragment(fragment)) {
+            lastTopSafIsHome = false
+            audioSilencer.setMuted(false, force = true)
+            overlayRenderer.removeFloatingPill()
+        }
+    }
+
     private fun onFragmentVisibilityChanged(fragment: Any?, visible: Boolean, source: String) {
         if (fragment == null) return
         val hostAct = fragmentActivityOf(fragment)
@@ -257,11 +293,22 @@ class TikTokFeedGuard(
         }
 
         val fragName = fragment.javaClass.name
+        if (isNonHomeSafFragment(fragment)) {
+            if (visible) {
+                lastTopSafIsHome = false
+                audioSilencer.setMuted(false, force = true)
+                overlayRenderer.removeFloatingPill()
+            }
+            return
+        }
         if (TikTokFeedMatcher.isHomeContainerName(fragName)) {
             if (!visible) {
                 // MainFragment hidden (e.g., switched to Inbox/Profile) -> re-check bottom tab
                 syncAudioFocusState(force = true)
             } else {
+                if (TikTokFeedMatcher.isMainRootFragmentName(fragName)) {
+                    lastTopSafIsHome = true
+                }
                 val changed = HostBridgeClient.refreshConfigIfNeeded()
                 applyForceLockIfRequested()
                 settleIfExpiredUnsettled()
@@ -279,7 +326,13 @@ class TikTokFeedGuard(
                 if (visible) audioSilencer.setMuted(false, force = true)
             }
             is TikTokFeedMatcher.MatchResult.Feed -> {
-                if (visible && root != null) {
+                if (!visible) {
+                    if (root != null && activeFeedRootRef?.get() === root) {
+                        schedulePostSwipeAudioSync()
+                    }
+                    return
+                }
+                if (root != null) {
                     activeFeedRootRef = WeakReference(root)
                     try {
                         root.setTag(HookAnchors.KEY_FEED_KEY, match.feedKey)
@@ -293,6 +346,7 @@ class TikTokFeedGuard(
                         feedLabel = match.label,
                         fragName = fragName
                     )
+                    schedulePostSwipeAudioSync()
                 }
             }
             is TikTokFeedMatcher.MatchResult.NonFeed -> {
@@ -305,26 +359,55 @@ class TikTokFeedGuard(
 
     private fun onFragmentLifecycle(fragment: Any?, method: String) {
         if (fragment == null) return
-        val root = fragmentViewOf(fragment) as? ViewGroup ?: return
+        val isResume = method == "onResume"
+        val fragName = fragment.javaClass.name
+
+        // Update SAF foreground state BEFORE any config refresh or root sync runs
+        val isNonHomeSaf = isNonHomeSafFragment(fragment)
+        val isMainRoot = TikTokFeedMatcher.isMainRootFragmentName(fragName)
+        if (isResume) {
+            if (isNonHomeSaf) {
+                lastTopSafIsHome = false
+                audioSilencer.setMuted(false, force = true)
+                overlayRenderer.removeFloatingPill()
+            } else if (isMainRoot) {
+                lastTopSafIsHome = true
+            }
+        }
+
+        val root = fragmentViewOf(fragment) as? ViewGroup ?: run {
+            if (isResume && isMainRoot) {
+                HostBridgeClient.refreshConfigIfNeeded()
+                applyForceLockIfRequested()
+                settleIfExpiredUnsettled()
+                refreshAllTrackedRoots(forceMuteCheck = true)
+            }
+            return
+        }
 
         HostBridgeClient.attachContext(root.context)
         val configChanged = HostBridgeClient.refreshConfigIfNeeded()
         applyForceLockIfRequested()
         settleIfExpiredUnsettled()
 
-        val isResume = method == "onResume"
         val hostActivity = fragmentActivityOf(fragment)
         if (hostActivity != null && !TikTokFeedMatcher.isMainHostActivityName(hostActivity.javaClass.name)) {
             if (isResume) {
                 audioSilencer.setMuted(false, force = true)
+                overlayRenderer.removeFloatingPill()
             }
             return
         }
         if (hostActivity != null) {
             mainActivityRef = WeakReference(hostActivity)
-            if (isResume || configChanged) {
+            if (isResume && !isNonHomeSaf || configChanged) {
                 bottomBarGuard.syncForActivity(hostActivity)
             }
+        }
+
+        if (isResume && isNonHomeSaf) {
+            DiagnosticCollector.maybeDump(root, fragName, parentFragmentOf(fragment)?.javaClass?.name, method, TikTokFeedMatcher.MatchResult.Excluded)
+            return
         }
 
         if (configChanged || HostBridgeClient.config.configVersion != lastAppliedConfigVersion) {
@@ -332,7 +415,11 @@ class TikTokFeedGuard(
             bottomBarGuard.syncTracked()
         }
 
-        val fragName = fragment.javaClass.name
+        if (isResume && TikTokFeedMatcher.isHomeContainerName(fragName)) {
+            refreshAllTrackedRoots(forceMuteCheck = true)
+            return
+        }
+
         val parentFrag = parentFragmentOf(fragment)
         val parentName = parentFrag?.javaClass?.name
         val isUnderHome = hasHomeContainerAncestor(parentFrag)
@@ -438,7 +525,7 @@ class TikTokFeedGuard(
 
     private fun syncAudioFocusState(force: Boolean) {
         val cfg = HostBridgeClient.config
-        if (!cfg.masterEnabled || !cfg.mutePlayer || !isMainActivityForeground) {
+        if (!cfg.masterEnabled || !cfg.mutePlayer || !isMainActivityForeground || !lastTopSafIsHome) {
             audioSilencer.setMuted(false, force = force)
             return
         }
@@ -459,31 +546,46 @@ class TikTokFeedGuard(
         audioSilencer.setMuted(true, force = force)
     }
 
-    private fun isFollowingFeedCurrentlyVisible(): Boolean {
-        val roots = snapshotRoots()
-        var followVisible = false
-        var otherFeedVisible = false
-        for (r in roots) {
-            val isFollow = (r.getTag(HookAnchors.KEY_IS_FOLLOW_FEED) as? Boolean) == true
-            if (isRootVisibleOnScreen(r)) {
-                if (isFollow) followVisible = true else otherFeedVisible = true
-            }
-        }
-        if (followVisible && !otherFeedVisible) return true
-        if (otherFeedVisible) return false
-        val active = activeFeedRootRef?.get() ?: return false
-        return (active.getTag(HookAnchors.KEY_IS_FOLLOW_FEED) as? Boolean) == true
+    private fun schedulePostSwipeAudioSync() {
+        try {
+            mainHandler.removeCallbacks(postSwipeAudioSyncRunnable)
+            mainHandler.postDelayed(postSwipeAudioSyncRunnable, 260L)
+        } catch (_: Throwable) {}
     }
 
-    private fun isRootVisibleOnScreen(root: ViewGroup): Boolean {
-        if (!root.isAttachedToWindow || !root.isShown || root.width <= 0 || root.height <= 0) return false
+    private fun isFollowingFeedCurrentlyVisible(): Boolean {
+        val roots = snapshotRoots()
+        var maxFollowW = 0
+        var maxOtherW = 0
+        for (r in roots) {
+            val w = visibleWidthOnScreen(r)
+            if (w <= 0) continue
+            val isFollow = (r.getTag(HookAnchors.KEY_IS_FOLLOW_FEED) as? Boolean) == true
+            if (isFollow) {
+                if (w > maxFollowW) maxFollowW = w
+            } else {
+                if (w > maxOtherW) maxOtherW = w
+            }
+        }
+        val active = activeFeedRootRef?.get()?.takeIf { it.isAttachedToWindow }
+        val activeIsFollow = active?.let { (it.getTag(HookAnchors.KEY_IS_FOLLOW_FEED) as? Boolean) == true }
+        return TikTokFeedMatcher.shouldTreatFollowingAsFocused(
+            maxFollowVisibleWidth = maxFollowW,
+            maxOtherVisibleWidth = maxOtherW,
+            activeRootIsFollow = activeIsFollow
+        )
+    }
+
+    private fun visibleWidthOnScreen(root: ViewGroup): Int {
+        if (!root.isAttachedToWindow || !root.isShown || root.width <= 0 || root.height <= 0) return 0
         return try {
             val rect = Rect()
             val visible = root.getGlobalVisibleRect(rect)
             val screenW = root.resources.displayMetrics.widthPixels
-            visible && rect.width() >= (screenW * 0.45f).toInt()
+            val minW = (screenW * 0.25f).toInt().coerceAtLeast(1)
+            if (visible && rect.width() >= minW) rect.width() else 0
         } catch (_: Throwable) {
-            false
+            0
         }
     }
 
@@ -541,14 +643,16 @@ class TikTokFeedGuard(
         val cfg = HostBridgeClient.config
         val s = HostBridgeClient.resolveStrings(cfg.language)
         val latestDecision = evaluateNow()
-        if (latestDecision is GateDecision.Block && latestDecision.reason != BlockReason.READY_TO_BROWSE) {
+        if (!cfg.masterEnabled || latestDecision !is GateDecision.Block || latestDecision.reason != BlockReason.READY_TO_BROWSE) {
             refreshAllTrackedRoots(forceMuteCheck = true)
-            when (latestDecision.reason) {
-                BlockReason.COOLDOWN -> toast(context, s.toastCooldownWait(TimeFormatter.formatCountdown(latestDecision.cooldownRemainingMs)))
-                BlockReason.CURFEW -> toast(context, s.toastCurfewActive(latestDecision.curfewWindowText ?: ""))
-                BlockReason.DAILY_MINUTES_EXCEEDED -> toast(context, s.toastDailyMinFull)
-                BlockReason.DAILY_SESSIONS_EXCEEDED -> toast(context, s.toastDailySessFull)
-                else -> {}
+            if (latestDecision is GateDecision.Block) {
+                when (latestDecision.reason) {
+                    BlockReason.COOLDOWN -> toast(context, s.toastCooldownWait(TimeFormatter.formatCountdown(latestDecision.cooldownRemainingMs)))
+                    BlockReason.CURFEW -> toast(context, s.toastCurfewActive(latestDecision.curfewWindowText ?: ""))
+                    BlockReason.DAILY_MINUTES_EXCEEDED -> toast(context, s.toastDailyMinFull)
+                    BlockReason.DAILY_SESSIONS_EXCEEDED -> toast(context, s.toastDailySessFull)
+                    else -> {}
+                }
             }
             return
         }
@@ -717,6 +821,12 @@ class TikTokFeedGuard(
                     if (!cfg.masterEnabled || (isFollow && cfg.allowFollowTab)) {
                         overlayRenderer.removeOverlay(root)
                         restoreHostContent(root, host)
+                        if (isFollow && cfg.allowFollowTab && audioSilencer.muted &&
+                            root.isShown && root.hasWindowFocus() && lastTopSafIsHome &&
+                            isFollowingFeedCurrentlyVisible()
+                        ) {
+                            syncAudioFocusState(force = false)
+                        }
                         return@OnGlobalLayoutListener
                     }
                     val decision = evaluateNow()
@@ -724,7 +834,7 @@ class TikTokFeedGuard(
                         is GateDecision.Block -> {
                             hideHostContent(root, host)
                             overlayRenderer.ensureOverlay(root, cfg, decision)
-                            if (root.hasWindowFocus()) {
+                            if (root.isShown && root.hasWindowFocus() && lastTopSafIsHome) {
                                 syncAudioFocusState(force = false)
                             }
                         }
@@ -875,6 +985,28 @@ class TikTokFeedGuard(
             guard++
             if (TikTokFeedMatcher.isHomeContainerName(f.javaClass.name)) return true
             f = parentFragmentOf(f)
+        }
+        return false
+    }
+
+    /**
+     * Detects non-home SAF (Single Activity Framework) pages hosted inside MainActivity
+     * (e.g., SearchRootFragment, DetailSafRootFragment, ChatRootFragment, LivePlayRootFragment,
+     * SparkSAFFragment, UserProfileSafeFragment) while excluding MainRootFragment itself.
+     */
+    private fun isNonHomeSafFragment(fragment: Any?): Boolean {
+        if (fragment == null) return false
+        val name = fragment.javaClass.name
+        if (TikTokFeedMatcher.isMainRootFragmentName(name)) return false
+        if (TikTokFeedMatcher.isNonHomeSafRootName(name)) return true
+        var cls: Class<*>? = fragment.javaClass.superclass
+        var guard = 0
+        while (cls != null && guard < 10) {
+            guard++
+            val cn = cls.name
+            if (cn in HookAnchors.SAF_FRAGMENT_BASE_CLASSES) return true
+            if (cn == "androidx.fragment.app.Fragment" || cn == "java.lang.Object") break
+            cls = cls.superclass
         }
         return false
     }

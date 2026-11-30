@@ -91,7 +91,11 @@ object TikTokFeedMatcher {
         "livereply",
         "livehighlight",
         "sharepanel",
-        "sendto"
+        "sendto",
+        "safrootfragment",
+        "saffragment",
+        "seriesinnerfeed",
+        "favoritevideotab"
     )
 
     /** DEX-verified passive home feed fragments in TikTok v47.9.3 (order matters: Following tagged explicitly). */
@@ -117,8 +121,12 @@ object TikTokFeedMatcher {
         FeedRule("baseexploretopicfeedfragment", "feed_explore", "Explore"),
         FeedRule("topicfeed", "feed_topic", "Topic"),
         FeedRule("repostfeedfragment", "feed_repost", "Repost"),
+        FeedRule("popularfeedfragment", "feed_popular", "Popular"),
+        FeedRule("feedpopularfragment", "feed_popular", "Popular"),
         FeedRule("dramapicksfragment", "feed_series", "Series"),
         FeedRule("dramatoptabmainfragment", "feed_series", "Series"),
+        FeedRule("aidramahometabfragment", "feed_series", "Series"),
+        FeedRule("serieshometabfragment", "feed_series", "Series"),
         FeedRule("baseseriestabfragment", "feed_series", "Series"),
         FeedRule("nearbyfragment", "feed_nearby", "Nearby"),
         FeedRule("activitytabcontainerfragment", "feed_activity", "Activity")
@@ -147,6 +155,49 @@ object TikTokFeedMatcher {
         if (className.isNullOrBlank()) return false
         val lower = className.lowercase()
         return HOME_CONTAINER_KEYWORDS.any { lower.contains(it) }
+    }
+
+    fun isMainRootFragmentName(className: String?): Boolean {
+        if (className.isNullOrBlank()) return false
+        return className.lowercase().contains("mainrootfragment")
+    }
+
+    /**
+     * Identifies non-home SAF (Single Activity Framework) root pages hosted inside MainActivity
+     * (e.g., SearchRootFragment, DetailSafRootFragment, ChatRootFragment, LivePlayRootFragment,
+     * SparkSAFFragment, UserProfileSafeFragment).
+     */
+    fun isNonHomeSafRootName(className: String?): Boolean {
+        if (className.isNullOrBlank()) return false
+        val lower = className.lowercase()
+        if (lower.contains("mainrootfragment")) return false
+        return lower.contains("safrootfragment") ||
+            lower.contains("saffragment") ||
+            lower.contains("searchrootfragment") ||
+            lower.contains("chatrootfragment") ||
+            lower.contains("liveplayrootfragment") ||
+            lower.contains("livebroadcastrootfragment") ||
+            lower.contains("detailrootfragment") ||
+            lower.contains("userprofilesafefragment") ||
+            lower.contains("favoritevideotabrootfragment")
+    }
+
+    /**
+     * Resolves whether the allowed Following feed is currently the active focused page,
+     * handling mid-swipe ViewPager animations where both For You and Following occupy screen width.
+     */
+    fun shouldTreatFollowingAsFocused(
+        maxFollowVisibleWidth: Int,
+        maxOtherVisibleWidth: Int,
+        activeRootIsFollow: Boolean?
+    ): Boolean {
+        if (maxFollowVisibleWidth > 0 && maxOtherVisibleWidth > 0) {
+            if (activeRootIsFollow != null) return activeRootIsFollow
+            return maxFollowVisibleWidth > maxOtherVisibleWidth
+        }
+        if (maxFollowVisibleWidth > 0) return true
+        if (maxOtherVisibleWidth > 0) return false
+        return activeRootIsFollow == true
     }
 
     fun isContainerDenied(className: String?): Boolean {

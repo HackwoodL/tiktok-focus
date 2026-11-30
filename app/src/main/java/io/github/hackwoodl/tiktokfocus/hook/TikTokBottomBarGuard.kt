@@ -4,6 +4,7 @@ import android.app.Activity
 import android.view.View
 import android.view.ViewGroup
 import android.widget.LinearLayout
+import android.widget.TabHost
 import android.widget.TextView
 import de.robv.android.xposed.XC_MethodHook
 import de.robv.android.xposed.XposedBridge
@@ -41,6 +42,7 @@ class TikTokBottomBarGuard {
     @Volatile private var cachedTabHostRef: WeakReference<ViewGroup>? = null
     @Volatile private var cachedBottomContainerRef: WeakReference<ViewGroup>? = null
     @Volatile private var currentBottomTabTag: String = TikTokBottomBarMatcher.TAG_HOME
+    @Volatile private var lastNotifiedTabTag: String? = null
 
     fun install(classLoader: ClassLoader) {
         installBottomTabNodeHook(classLoader)
@@ -102,30 +104,34 @@ class TikTokBottomBarGuard {
                         val host = param.thisObject as? ViewGroup
                         if (host != null) cachedTabHostRef = WeakReference(host)
                         val tag = (param.args?.firstOrNull() as? String) ?: host?.let { readCurrentTabTag(it) } ?: return
-                        if (tag.isNotBlank()) {
-                            currentBottomTabTag = tag
-                            onTabSelectionChanged?.invoke(tag)
-                        }
+                        notifyTabChangedIfNeeded(tag)
                     } catch (_: Throwable) {}
                 }
             })
-            XposedBridge.hookAllMethods(tabHostCls, "setCurrentTabByTag", object : XC_MethodHook() {
+            // FragmentTabHost inherits setCurrentTabByTag from android.widget.TabHost without overriding it
+            XposedBridge.hookAllMethods(TabHost::class.java, "setCurrentTabByTag", object : XC_MethodHook() {
                 override fun afterHookedMethod(param: MethodHookParam) {
                     try {
-                        val host = param.thisObject as? ViewGroup
-                        if (host != null) cachedTabHostRef = WeakReference(host)
-                        val tag = (param.args?.firstOrNull() as? String) ?: host?.let { readCurrentTabTag(it) } ?: return
-                        if (tag.isNotBlank()) {
-                            currentBottomTabTag = tag
-                            onTabSelectionChanged?.invoke(tag)
-                        }
+                        val host = param.thisObject as? ViewGroup ?: return
+                        if (!tabHostCls.isInstance(host)) return
+                        cachedTabHostRef = WeakReference(host)
+                        val tag = (param.args?.firstOrNull() as? String) ?: readCurrentTabTag(host) ?: return
+                        notifyTabChangedIfNeeded(tag)
                     } catch (_: Throwable) {}
                 }
             })
-            XLog.i("已挂 FragmentTabHost 切换 Hook: onTabChanged / setCurrentTabByTag")
+            XLog.i("已挂 FragmentTabHost 切换 Hook: onTabChanged / TabHost#setCurrentTabByTag")
         } catch (t: Throwable) {
             XLog.e("挂载 FragmentTabHost Hook 失败（已忽略）", t)
         }
+    }
+
+    private fun notifyTabChangedIfNeeded(tag: String) {
+        if (tag.isBlank()) return
+        currentBottomTabTag = tag
+        if (lastNotifiedTabTag == tag) return
+        lastNotifiedTabTag = tag
+        onTabSelectionChanged?.invoke(tag)
     }
 
     fun syncForActivity(activity: Activity?) {
@@ -136,7 +142,10 @@ class TikTokBottomBarGuard {
 
         val tabHost = resolveTabHost(act)
         if (tabHost != null) {
-            readCurrentTabTag(tabHost)?.let { currentBottomTabTag = it }
+            readCurrentTabTag(tabHost)?.let {
+                currentBottomTabTag = it
+                lastNotifiedTabTag = it
+            }
         }
 
         if (snapshotTrackedTabs().isEmpty()) {
@@ -268,11 +277,11 @@ class TikTokBottomBarGuard {
                     view.setTag(HookAnchors.KEY_HIDDEN_BY_MODULE, true)
                     view.visibility = View.GONE
                     anyChanged = true
-                } else if (!wasHiddenByModule) {
-                    view.setTag(HookAnchors.KEY_HIDDEN_BY_MODULE, true)
                 }
-                if (view.isClickable) view.isClickable = false
-                if (view.isEnabled) view.isEnabled = false
+                if (view.getTag(HookAnchors.KEY_HIDDEN_BY_MODULE) == true) {
+                    if (view.isClickable) view.isClickable = false
+                    if (view.isEnabled) view.isEnabled = false
+                }
                 if (parentToRelayout == null) parentToRelayout = view.parent as? ViewGroup
             } else if (wasHiddenByModule) {
                 view.setTag(HookAnchors.KEY_HIDDEN_BY_MODULE, null)
@@ -324,6 +333,7 @@ class TikTokBottomBarGuard {
                 }
 
                 currentBottomTabTag = TikTokBottomBarMatcher.TAG_HOME
+                lastNotifiedTabTag = TikTokBottomBarMatcher.TAG_HOME
                 onTabSelectionChanged?.invoke(TikTokBottomBarMatcher.TAG_HOME)
                 XLog.i("当前选中的底栏入口已被隐藏，已自动切回 Home")
             } catch (t: Throwable) {
