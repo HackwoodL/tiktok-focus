@@ -7,6 +7,7 @@ package io.github.hackwoodl.tiktokfocus.hook
 object HookAnchors {
     val FRAGMENT_BASE_CLASSES = listOf("androidx.fragment.app.Fragment")
     val FRAGMENT_LIFECYCLE_METHODS = listOf("onResume", "onViewCreated")
+    val FRAGMENT_TEARDOWN_METHODS = listOf("onStop", "onDestroyView")
     val SAF_FRAGMENT_BASE_CLASSES = setOf(
         "androidx.fragment.app.SAFTikTokFragment",
         "androidx.fragment.app.SAFBaseFragment"
@@ -18,6 +19,8 @@ object HookAnchors {
     const val TT_VIDEO_ENGINE_CLASS = "com.ss.ttvideoengine.TTVideoEngine"
     val TT_VIDEO_ENGINE_CAPTURE_METHODS = listOf("play", "start", "prepare", "setSurface")
     val TT_VIDEO_ENGINE_PLAYBACK_START_METHODS = setOf("play", "start")
+    val TT_VIDEO_ENGINE_STOP_METHODS = listOf("stop")
+    val TT_VIDEO_ENGINE_RELEASE_METHODS = listOf("release", "releaseAsync")
 
     // Verified bottom bar & tab host classes in TikTok v47.9.3 DEX
     const val BOTTOM_TAB_NODE_CLASS = "com.ss.android.ugc.aweme.hometab.base.BottomTabNode"

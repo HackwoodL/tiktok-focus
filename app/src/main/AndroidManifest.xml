@@ -30,8 +30,7 @@
         <!-- ===================== Material 3 Settings Entry (LSPosed Manager) ===================== -->
         <activity
             android:name=".SettingsActivity"
-            android:exported="true"
-            android:label="@string/app_name">
+            android:exported="true">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="de.robv.android.xposed.category.MODULE_SETTINGS" />

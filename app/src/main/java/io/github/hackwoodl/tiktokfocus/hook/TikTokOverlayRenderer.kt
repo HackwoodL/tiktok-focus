@@ -8,12 +8,14 @@ import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.GradientDrawable
+import android.os.Build
 import android.text.InputType
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
 import android.view.Window
+import android.view.WindowInsets
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.LinearLayout
@@ -26,6 +28,7 @@ import io.github.hackwoodl.tiktokfocus.core.logic.TimeFormatter
 import io.github.hackwoodl.tiktokfocus.core.model.BlockReason
 import io.github.hackwoodl.tiktokfocus.core.model.GateDecision
 import io.github.hackwoodl.tiktokfocus.core.model.ModuleConfig
+import java.util.Locale
 
 /**
  * Zero-dependency Material 3 Dark AMOLED (#000000) overlay renderer inside TikTok's process.
@@ -597,7 +600,7 @@ class TikTokOverlayRenderer(
 
         val customEdit = EditText(act).apply {
             inputType = InputType.TYPE_CLASS_NUMBER
-            setText(selectedMinutes.toString())
+            setText(String.format(Locale.US, "%d", selectedMinutes))
             setSelection(text.length)
             setTextColor(Color.parseColor("#F1F4F8"))
             setHintTextColor(Color.parseColor("#6D7785"))
@@ -651,7 +654,7 @@ class TikTokOverlayRenderer(
                 setOnClickListener {
                     if (mins == null) {
                         customMode = true
-                        customEdit.setText(selectedMinutes.toString())
+                        customEdit.setText(String.format(Locale.US, "%d", selectedMinutes))
                         customEdit.setSelection(customEdit.text.length)
                     } else if (mins <= allowedMax) {
                         customMode = false
@@ -682,7 +685,7 @@ class TikTokOverlayRenderer(
                 val cur = customEdit.text?.toString()?.trim()?.toIntOrNull() ?: selectedMinutes
                 val next = (cur + delta).coerceIn(1, allowedMax)
                 selectedMinutes = next
-                customEdit.setText(next.toString())
+                customEdit.setText(String.format(Locale.US, "%d", next))
                 customEdit.setSelection(customEdit.text.length)
             }
         }
@@ -894,10 +897,20 @@ class TikTokOverlayRenderer(
         try { dialog.show() } catch (_: Throwable) {}
     }
 
-    private fun getStatusBarHeight(ctx: Context, fallbackPx: Int): Int {
+    private fun getStatusBarHeight(act: Activity, fallbackPx: Int): Int {
         return try {
-            val resId = ctx.resources.getIdentifier("status_bar_height", "dimen", "android")
-            if (resId > 0) ctx.resources.getDimensionPixelSize(resId) else fallbackPx
+            val insets = act.window?.decorView?.rootWindowInsets
+            val top = if (insets != null) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    insets.getInsetsIgnoringVisibility(WindowInsets.Type.statusBars()).top
+                } else {
+                    @Suppress("DEPRECATION")
+                    insets.stableInsetTop
+                }
+            } else {
+                0
+            }
+            if (top > 0) top else fallbackPx
         } catch (_: Throwable) {
             fallbackPx
         }

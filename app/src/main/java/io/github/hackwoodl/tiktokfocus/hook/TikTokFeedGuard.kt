@@ -20,6 +20,7 @@ import io.github.hackwoodl.tiktokfocus.XLog
 import io.github.hackwoodl.tiktokfocus.core.logic.DisciplineEngine
 import io.github.hackwoodl.tiktokfocus.core.logic.TikTokBottomBarMatcher
 import io.github.hackwoodl.tiktokfocus.core.logic.TikTokFeedMatcher
+import io.github.hackwoodl.tiktokfocus.core.logic.TikTokFocusPolicy
 import io.github.hackwoodl.tiktokfocus.core.logic.TimeFormatter
 import io.github.hackwoodl.tiktokfocus.core.model.BlockReason
 import io.github.hackwoodl.tiktokfocus.core.model.FloatingPillMode
@@ -27,6 +28,7 @@ import io.github.hackwoodl.tiktokfocus.core.model.GateDecision
 import io.github.hackwoodl.tiktokfocus.core.model.ModuleConfig
 import java.lang.ref.WeakReference
 import java.util.Collections
+import java.util.IdentityHashMap
 import java.util.WeakHashMap
 
 /**
@@ -47,6 +49,8 @@ class TikTokFeedGuard(
 ) {
 
     private val feedRoots = Collections.newSetFromMap(WeakHashMap<ViewGroup, Boolean>())
+    private val excludedRoots = WeakHashMap<ViewGroup, WeakReference<Any>>()
+    private val startedNonHomeSafs = Collections.newSetFromMap(WeakHashMap<Any, Boolean>())
     private val mainHandler by lazy { Handler(Looper.getMainLooper()) }
     private val reminderCallbacks = ArrayList<Runnable>()
 
@@ -56,6 +60,7 @@ class TikTokFeedGuard(
     @Volatile private var lastTopSafIsHome: Boolean = true
     @Volatile private var scheduledForBrowseUntil = 0L
     @Volatile private var lastAppliedConfigVersion = -1L
+    @Volatile private var lastMasterEnabled: Boolean = true
 
     private val postSwipeAudioSyncRunnable = Runnable {
         syncAudioFocusState(force = false)
@@ -89,12 +94,16 @@ class TikTokFeedGuard(
             }
             val inLastMinute = left <= ModuleConfig.LAST_MINUTE_PILL_SECONDS * 1000L
             val inFinalWarning = left <= ModuleConfig.FINAL_WARNING_SECONDS * 1000L
-            val onFeedTab = bottomBarGuard.isCurrentTabFeedContainer(mainActivityRef?.get())
-            val shouldShowPill = isMainActivityForeground && lastTopSafIsHome && onFeedTab && when (cfg.floatingPillMode) {
-                FloatingPillMode.ALWAYS -> true
-                FloatingPillMode.LAST_MINUTE -> inLastMinute
-                FloatingPillMode.OFF -> false
-            }
+            val act = mainActivityRef?.get()
+            val topIsHome = if (act != null) resolveLiveTopSafIsHome(act) else lastTopSafIsHome
+            lastTopSafIsHome = topIsHome
+            val onFeedTab = bottomBarGuard.isCurrentTabFeedContainer(act)
+            val shouldShowPill = isMainActivityForeground && topIsHome && onFeedTab &&
+                !hasVisibleExcludedRootOnScreen() && when (cfg.floatingPillMode) {
+                    FloatingPillMode.ALWAYS -> true
+                    FloatingPillMode.LAST_MINUTE -> inLastMinute
+                    FloatingPillMode.OFF -> false
+                }
             if (shouldShowPill) {
                 overlayRenderer.showOrUpdateFloatingPill(
                     activity = mainActivityRef?.get(),
@@ -148,6 +157,7 @@ class TikTokFeedGuard(
                             settleIfExpiredUnsettled()
                             isMainActivityForeground = true
                             mainActivityRef = WeakReference(act)
+                            lastTopSafIsHome = resolveLiveTopSafIsHome(act)
                             syncAudioFocusState(force = false)
                         } else {
                             isMainActivityForeground = false
@@ -171,6 +181,7 @@ class TikTokFeedGuard(
                             return
                         }
                         mainActivityRef = WeakReference(act)
+                        lastTopSafIsHome = resolveLiveTopSafIsHome(act)
                         HostBridgeClient.refreshConfigIfNeeded(bypassThrottle = true)
                         applyForceLockIfRequested()
                         settleIfExpiredUnsettled()
@@ -182,7 +193,21 @@ class TikTokFeedGuard(
                     }
                 }
             })
-            XLog.i("已挂 Activity 统一焦点与热同步 Hook: onCreate / onStart / onResume")
+
+            // Runs inside FragmentActivity#onStop BEFORE Fragment#onStop dispatches, so backgrounding
+            // TikTok from a non-home SAF page (e.g., PiP/Live) never looks like returning to Home.
+            XposedBridge.hookAllMethods(Activity::class.java, "onStop", object : XC_MethodHook() {
+                override fun beforeHookedMethod(param: MethodHookParam) {
+                    try {
+                        val act = param.thisObject as? Activity ?: return
+                        if (mainActivityRef?.get() === act) {
+                            isMainActivityForeground = false
+                            overlayRenderer.removeFloatingPill()
+                        }
+                    } catch (_: Throwable) {}
+                }
+            })
+            XLog.i("已挂 Activity 统一焦点与热同步 Hook: onCreate / onStart / onResume / onStop")
         } catch (t: Throwable) {
             XLog.e("挂载 Activity 焦点 Hook 失败", t)
         }
@@ -222,6 +247,21 @@ class TikTokFeedGuard(
                 XLog.d("挂载 $clazzName#onStart 失败: ${t.message}")
             }
 
+            for (teardownMethod in HookAnchors.FRAGMENT_TEARDOWN_METHODS) {
+                try {
+                    XposedBridge.hookAllMethods(fragClass, teardownMethod, object : XC_MethodHook() {
+                        override fun afterHookedMethod(param: MethodHookParam) {
+                            try {
+                                onFragmentTeardown(param.thisObject)
+                            } catch (_: Throwable) {}
+                        }
+                    })
+                    XLog.i("已挂 Fragment Hook: $clazzName#$teardownMethod")
+                } catch (t: Throwable) {
+                    XLog.d("挂载 $clazzName#$teardownMethod 失败: ${t.message}")
+                }
+            }
+
             try {
                 XposedBridge.hookAllMethods(fragClass, "onHiddenChanged", object : XC_MethodHook() {
                     override fun afterHookedMethod(param: MethodHookParam) {
@@ -259,6 +299,7 @@ class TikTokFeedGuard(
             overlayRenderer.removeFloatingPill()
             return
         }
+        synchronized(excludedRoots) { excludedRoots.clear() }
         val changed = HostBridgeClient.refreshConfigIfNeeded()
         applyForceLockIfRequested()
         settleIfExpiredUnsettled()
@@ -278,9 +319,39 @@ class TikTokFeedGuard(
             return
         }
         if (isNonHomeSafFragment(fragment)) {
-            lastTopSafIsHome = false
-            audioSilencer.setMuted(false, force = true)
-            overlayRenderer.removeFloatingPill()
+            synchronized(startedNonHomeSafs) { startedNonHomeSafs.add(fragment) }
+            val isCandidate = TikTokFocusPolicy.isForegroundSafCandidate(
+                isHidden = isFragmentHiddenIncludingAncestors(fragment),
+                isRemovingOrDetached = isFragmentRemovingOrDetached(fragment)
+            )
+            if (isCandidate) {
+                lastTopSafIsHome = false
+                audioSilencer.setMuted(false, force = true)
+                overlayRenderer.removeFloatingPill()
+            }
+        }
+    }
+
+    private fun onFragmentTeardown(fragment: Any?) {
+        if (fragment == null) return
+        if (isNonHomeSafFragment(fragment)) {
+            synchronized(startedNonHomeSafs) { startedNonHomeSafs.remove(fragment) }
+            val hostAct = fragmentActivityOf(fragment) ?: mainActivityRef?.get()
+            if (hostAct != null && !TikTokFeedMatcher.isMainHostActivityName(hostAct.javaClass.name)) return
+            if (!isMainActivityForeground) return
+            val topIsHome = resolveLiveTopSafIsHome(hostAct, excludingFragment = fragment)
+            val changed = lastTopSafIsHome != topIsHome
+            lastTopSafIsHome = topIsHome
+            if (topIsHome) {
+                refreshAllTrackedRoots(forceMuteCheck = true)
+            } else if (changed) {
+                syncAudioFocusState(force = true)
+            }
+            return
+        }
+        val root = fragmentViewOf(fragment) as? ViewGroup
+        if (removeExcludedRoot(root, fragment) && isMainActivityForeground) {
+            syncAudioFocusState(force = true)
         }
     }
 
@@ -295,9 +366,26 @@ class TikTokFeedGuard(
         val fragName = fragment.javaClass.name
         if (isNonHomeSafFragment(fragment)) {
             if (visible) {
-                lastTopSafIsHome = false
-                audioSilencer.setMuted(false, force = true)
-                overlayRenderer.removeFloatingPill()
+                val isCandidate = TikTokFocusPolicy.isForegroundSafCandidate(
+                    isHidden = isFragmentHiddenIncludingAncestors(fragment),
+                    isRemovingOrDetached = isFragmentRemovingOrDetached(fragment)
+                )
+                if (isCandidate) {
+                    if (isFragmentAtLeastStarted(fragment)) {
+                        synchronized(startedNonHomeSafs) { startedNonHomeSafs.add(fragment) }
+                    }
+                    lastTopSafIsHome = false
+                    audioSilencer.setMuted(false, force = true)
+                    overlayRenderer.removeFloatingPill()
+                }
+            } else if (isMainActivityForeground) {
+                val topIsHome = resolveLiveTopSafIsHome(hostAct ?: mainActivityRef?.get(), excludingFragment = fragment)
+                lastTopSafIsHome = topIsHome
+                if (topIsHome) {
+                    refreshAllTrackedRoots(forceMuteCheck = true)
+                } else {
+                    syncAudioFocusState(force = true)
+                }
             }
             return
         }
@@ -307,7 +395,7 @@ class TikTokFeedGuard(
                 syncAudioFocusState(force = true)
             } else {
                 if (TikTokFeedMatcher.isMainRootFragmentName(fragName)) {
-                    lastTopSafIsHome = true
+                    lastTopSafIsHome = resolveLiveTopSafIsHome(hostAct ?: mainActivityRef?.get())
                 }
                 val changed = HostBridgeClient.refreshConfigIfNeeded()
                 applyForceLockIfRequested()
@@ -323,7 +411,22 @@ class TikTokFeedGuard(
         val match = TikTokFeedMatcher.classify(fragName, isUnderHomeContainer = isUnderHome, hasVideoMarker = false)
         when (match) {
             is TikTokFeedMatcher.MatchResult.Excluded -> {
-                if (visible) audioSilencer.setMuted(false, force = true)
+                if (!visible) {
+                    removeExcludedRoot(root, fragment)
+                    if (isMainActivityForeground) {
+                        if (source == "onHiddenChanged") {
+                            syncAudioFocusState(force = true)
+                        }
+                        schedulePostSwipeAudioSync()
+                    }
+                } else {
+                    handleExcludedFragmentVisible(
+                        fragment = fragment,
+                        root = root,
+                        hostAct = hostAct,
+                        fromUserVisibleHint = source == "setUserVisibleHint"
+                    )
+                }
             }
             is TikTokFeedMatcher.MatchResult.Feed -> {
                 if (!visible) {
@@ -361,22 +464,30 @@ class TikTokFeedGuard(
         if (fragment == null) return
         val isResume = method == "onResume"
         val fragName = fragment.javaClass.name
+        val hostActivity = fragmentActivityOf(fragment)
 
-        // Update SAF foreground state BEFORE any config refresh or root sync runs
+        // Update SAF foreground state BEFORE any config refresh or root sync runs,
+        // respecting hidden / teardown state and live FragmentManager stack.
         val isNonHomeSaf = isNonHomeSafFragment(fragment)
         val isMainRoot = TikTokFeedMatcher.isMainRootFragmentName(fragName)
+        val isHidden = isFragmentHiddenIncludingAncestors(fragment)
+        val isTearingDown = isFragmentRemovingOrDetached(fragment)
         if (isResume) {
             if (isNonHomeSaf) {
-                lastTopSafIsHome = false
-                audioSilencer.setMuted(false, force = true)
-                overlayRenderer.removeFloatingPill()
+                if (TikTokFocusPolicy.isForegroundSafCandidate(isHidden, isTearingDown)) {
+                    synchronized(startedNonHomeSafs) { startedNonHomeSafs.add(fragment) }
+                    lastTopSafIsHome = false
+                    audioSilencer.setMuted(false, force = true)
+                    overlayRenderer.removeFloatingPill()
+                }
             } else if (isMainRoot) {
-                lastTopSafIsHome = true
+                val liveTopIsHome = resolveLiveTopSafIsHome(hostActivity ?: mainActivityRef?.get())
+                lastTopSafIsHome = if (isHidden || isTearingDown) false else liveTopIsHome
             }
         }
 
         val root = fragmentViewOf(fragment) as? ViewGroup ?: run {
-            if (isResume && isMainRoot) {
+            if (isResume && isMainRoot && !isHidden && !isTearingDown) {
                 HostBridgeClient.refreshConfigIfNeeded()
                 applyForceLockIfRequested()
                 settleIfExpiredUnsettled()
@@ -390,7 +501,6 @@ class TikTokFeedGuard(
         applyForceLockIfRequested()
         settleIfExpiredUnsettled()
 
-        val hostActivity = fragmentActivityOf(fragment)
         if (hostActivity != null && !TikTokFeedMatcher.isMainHostActivityName(hostActivity.javaClass.name)) {
             if (isResume) {
                 audioSilencer.setMuted(false, force = true)
@@ -416,7 +526,9 @@ class TikTokFeedGuard(
         }
 
         if (isResume && TikTokFeedMatcher.isHomeContainerName(fragName)) {
-            refreshAllTrackedRoots(forceMuteCheck = true)
+            if (!isHidden && !isTearingDown) {
+                refreshAllTrackedRoots(forceMuteCheck = true)
+            }
             return
         }
 
@@ -447,7 +559,12 @@ class TikTokFeedGuard(
         when (match) {
             is TikTokFeedMatcher.MatchResult.Excluded -> {
                 if (isResume) {
-                    audioSilencer.setMuted(false, force = true)
+                    handleExcludedFragmentVisible(
+                        fragment = fragment,
+                        root = root,
+                        hostAct = hostActivity,
+                        fromUserVisibleHint = false
+                    )
                 }
             }
             is TikTokFeedMatcher.MatchResult.NonFeed -> return
@@ -456,17 +573,96 @@ class TikTokFeedGuard(
                     root.setTag(HookAnchors.KEY_FEED_KEY, match.feedKey)
                     root.setTag(HookAnchors.KEY_IS_FOLLOW_FEED, match.isFollowFeed)
                 } catch (_: Throwable) {}
-                if (isResume) {
+                val isForegroundFeed = isResume && !isHidden && !isTearingDown && fragmentUserVisibleHintOf(fragment)
+                if (isForegroundFeed) {
                     activeFeedRootRef = WeakReference(root)
                 }
                 attachKeeper(root)
                 applyDecisionToRoot(
                     root = root,
                     isFollowFeed = match.isFollowFeed,
-                    isForegroundEvent = isResume,
+                    isForegroundEvent = isForegroundFeed,
                     feedLabel = match.label,
                     fragName = fragName
                 )
+            }
+        }
+    }
+
+    private fun handleExcludedFragmentVisible(
+        fragment: Any,
+        root: ViewGroup?,
+        hostAct: Activity?,
+        fromUserVisibleHint: Boolean
+    ) {
+        val act = hostAct ?: mainActivityRef?.get()
+        val topIsHome = if (act != null) resolveLiveTopSafIsHome(act) else lastTopSafIsHome
+        lastTopSafIsHome = topIsHome
+        val isFeedTab = bottomBarGuard.isCurrentTabFeedContainer(act)
+        val isHidden = isFragmentHiddenIncludingAncestors(fragment)
+        val isTearingDown = isFragmentRemovingOrDetached(fragment)
+        val userHint = fragmentUserVisibleHintOf(fragment)
+        val occupying = root != null && isViewVisiblyOccupyingScreen(root)
+
+        if (root != null) {
+            if (topIsHome && isFeedTab && !isHidden && !isTearingDown) {
+                // Keep candidate tracked so hasVisibleExcludedRootOnScreen() reflects live screen geometry
+                // across mid-swipe ViewPager animations without polluting non-feed bottom tab transitions.
+                synchronized(excludedRoots) { excludedRoots[root] = WeakReference(fragment) }
+            } else {
+                synchronized(excludedRoots) { excludedRoots.remove(root) }
+            }
+        }
+
+        val shouldUnmute = TikTokFocusPolicy.shouldExcludedFragmentUnmute(
+            isHiddenOrAncestorHidden = isHidden,
+            isRemovingOrDetached = isTearingDown,
+            userVisibleHint = userHint,
+            topSafIsHome = topIsHome,
+            isCurrentTabFeedContainer = isFeedTab,
+            isViewOccupyingScreen = occupying
+        )
+        if (shouldUnmute) {
+            audioSilencer.setMuted(false, force = true)
+            overlayRenderer.removeFloatingPill()
+            return
+        }
+
+        if (!isHidden && !isTearingDown && userHint && root != null && root.visibility == View.VISIBLE) {
+            val needsDeferredCheck = (!root.isLaidOut || root.width <= 0 || root.height <= 0) || fromUserVisibleHint
+            if (needsDeferredCheck) {
+                val fragRef = WeakReference(fragment)
+                val rootRef = WeakReference(root)
+                val actRef = WeakReference(act)
+                root.post {
+                    try {
+                        val f = fragRef.get() ?: return@post
+                        val r = rootRef.get() ?: return@post
+                        if (!r.isAttachedToWindow) return@post
+                        val a = actRef.get() ?: mainActivityRef?.get()
+                        val liveHome = if (a != null) resolveLiveTopSafIsHome(a) else lastTopSafIsHome
+                        lastTopSafIsHome = liveHome
+                        val liveFeedTab = bottomBarGuard.isCurrentTabFeedContainer(a)
+                        val liveHidden = isFragmentHiddenIncludingAncestors(f)
+                        val liveTear = isFragmentRemovingOrDetached(f)
+                        val liveHint = fragmentUserVisibleHintOf(f)
+                        val liveOcc = isViewVisiblyOccupyingScreen(r)
+                        if (TikTokFocusPolicy.shouldExcludedFragmentUnmute(
+                                isHiddenOrAncestorHidden = liveHidden,
+                                isRemovingOrDetached = liveTear,
+                                userVisibleHint = liveHint,
+                                topSafIsHome = liveHome,
+                                isCurrentTabFeedContainer = liveFeedTab,
+                                isViewOccupyingScreen = liveOcc
+                            )
+                        ) {
+                            syncAudioFocusState(force = true)
+                        }
+                    } catch (_: Throwable) {}
+                }
+                if (fromUserVisibleHint) {
+                    schedulePostSwipeAudioSync()
+                }
             }
         }
     }
@@ -525,25 +721,42 @@ class TikTokFeedGuard(
 
     private fun syncAudioFocusState(force: Boolean) {
         val cfg = HostBridgeClient.config
-        if (!cfg.masterEnabled || !cfg.mutePlayer || !isMainActivityForeground || !lastTopSafIsHome) {
-            audioSilencer.setMuted(false, force = force)
-            return
-        }
         val act = mainActivityRef?.get()
-        if (!bottomBarGuard.isCurrentTabFeedContainer(act)) {
-            audioSilencer.setMuted(false, force = force)
-            return
+        val topIsHome = if (isMainActivityForeground && act != null) {
+            resolveLiveTopSafIsHome(act).also { lastTopSafIsHome = it }
+        } else {
+            lastTopSafIsHome
         }
-        val decision = evaluateNow()
-        if (decision !is GateDecision.Block) {
-            audioSilencer.setMuted(false, force = force)
-            return
+        val isFeedTab = if (isMainActivityForeground) {
+            bottomBarGuard.isCurrentTabFeedContainer(act)
+        } else {
+            true
         }
-        if (cfg.allowFollowTab && isFollowingFeedCurrentlyVisible()) {
-            audioSilencer.setMuted(false, force = force)
-            return
+        val visibleExcluded = isMainActivityForeground && topIsHome && isFeedTab && hasVisibleExcludedRootOnScreen()
+        val isGateBlocked = if (cfg.masterEnabled && cfg.mutePlayer && isMainActivityForeground && topIsHome && isFeedTab && !visibleExcluded) {
+            evaluateNow() is GateDecision.Block
+        } else {
+            false
         }
-        audioSilencer.setMuted(true, force = force)
+        val isFollowingFocused = isGateBlocked && cfg.allowFollowTab && isFollowingFeedCurrentlyVisible()
+
+        when (
+            TikTokFocusPolicy.evaluateAudioFocus(
+                masterEnabled = cfg.masterEnabled,
+                mutePlayer = cfg.mutePlayer,
+                isMainActivityForeground = isMainActivityForeground,
+                topSafIsHome = topIsHome,
+                isCurrentTabFeedContainer = isFeedTab,
+                hasVisibleExcludedOverlay = visibleExcluded,
+                isGateBlocked = isGateBlocked,
+                allowFollowTab = cfg.allowFollowTab,
+                isFollowingFocused = isFollowingFocused
+            )
+        ) {
+            TikTokFocusPolicy.AudioFocusAction.MUTE -> audioSilencer.setMuted(true, force = force)
+            TikTokFocusPolicy.AudioFocusAction.UNMUTE -> audioSilencer.setMuted(false, force = force)
+            TikTokFocusPolicy.AudioFocusAction.KEEP -> {}
+        }
     }
 
     private fun schedulePostSwipeAudioSync() {
@@ -576,17 +789,77 @@ class TikTokFeedGuard(
         )
     }
 
-    private fun visibleWidthOnScreen(root: ViewGroup): Int {
-        if (!root.isAttachedToWindow || !root.isShown || root.width <= 0 || root.height <= 0) return 0
+    private fun visibleRectOnScreen(root: ViewGroup): Rect? {
+        if (!root.isAttachedToWindow || !root.isShown || root.width <= 0 || root.height <= 0) return null
         return try {
             val rect = Rect()
-            val visible = root.getGlobalVisibleRect(rect)
-            val screenW = root.resources.displayMetrics.widthPixels
-            val minW = (screenW * 0.25f).toInt().coerceAtLeast(1)
-            if (visible && rect.width() >= minW) rect.width() else 0
+            if (!root.getGlobalVisibleRect(rect)) return null
+            val dm = root.resources.displayMetrics
+            val boundsW = root.rootView?.width?.takeIf { it > 0 } ?: dm.widthPixels
+            val boundsH = root.rootView?.height?.takeIf { it > 0 } ?: dm.heightPixels
+            if (!rect.intersect(0, 0, boundsW, boundsH)) return null
+            rect
         } catch (_: Throwable) {
-            0
+            null
         }
+    }
+
+    private fun visibleWidthOnScreen(root: ViewGroup): Int {
+        val rect = visibleRectOnScreen(root) ?: return 0
+        val dm = root.resources.displayMetrics
+        val boundsW = root.rootView?.width?.takeIf { it > 0 } ?: dm.widthPixels
+        val minW = (boundsW * 0.25f).toInt().coerceAtLeast(1)
+        return if (rect.width() >= minW) rect.width() else 0
+    }
+
+    private fun isViewVisiblyOccupyingScreen(root: ViewGroup): Boolean {
+        val rect = visibleRectOnScreen(root) ?: return false
+        val dm = root.resources.displayMetrics
+        val boundsW = root.rootView?.width?.takeIf { it > 0 } ?: dm.widthPixels
+        val boundsH = root.rootView?.height?.takeIf { it > 0 } ?: dm.heightPixels
+        val minW = (boundsW * 0.50f).toInt().coerceAtLeast(1)
+        val minH = (boundsH * 0.25f).toInt().coerceAtLeast(1)
+        return rect.width() >= minW && rect.height() >= minH
+    }
+
+    private fun hasVisibleExcludedRootOnScreen(): Boolean {
+        val snapshot = synchronized(excludedRoots) {
+            excludedRoots.entries.map { it.key to it.value.get() }
+        }
+        for ((root, frag) in snapshot) {
+            if (!root.isAttachedToWindow || !root.isShown) continue
+            if (frag != null) {
+                if (isFragmentHiddenIncludingAncestors(frag) ||
+                    isFragmentRemovingOrDetached(frag) ||
+                    !fragmentUserVisibleHintOf(frag)
+                ) {
+                    continue
+                }
+            }
+            if (isViewVisiblyOccupyingScreen(root)) return true
+        }
+        return false
+    }
+
+    private fun removeExcludedRoot(root: ViewGroup?, fragment: Any?): Boolean {
+        var removed = false
+        synchronized(excludedRoots) {
+            if (root != null && excludedRoots.remove(root) != null) {
+                removed = true
+            }
+            if (fragment != null) {
+                val it = excludedRoots.entries.iterator()
+                while (it.hasNext()) {
+                    val entry = it.next()
+                    val ref = entry.value.get()
+                    if (ref == null || ref === fragment) {
+                        it.remove()
+                        if (ref === fragment) removed = true
+                    }
+                }
+            }
+        }
+        return removed
     }
 
     private fun evaluateNow(): GateDecision {
@@ -666,13 +939,13 @@ class TikTokFeedGuard(
             nowElapsedMs = nowMono
         )
         HostBridgeClient.saveTimerOnSessionStart(snapshot)
-        audioSilencer.setMuted(false, force = true)
-
         for (r in snapshotRoots()) {
             val host = overlayRenderer.resolveOverlayHost(r)
             overlayRenderer.removeOverlay(r)
             restoreHostContent(r, host)
         }
+        audioSilencer.setMuted(false, force = true)
+        audioSilencer.resumePausedEngines()
 
         scheduledForBrowseUntil = 0L
         ensureBrowseTimersScheduled()
@@ -726,6 +999,8 @@ class TikTokFeedGuard(
 
     private fun refreshAllTrackedRoots(forceMuteCheck: Boolean = false) {
         val cfg = HostBridgeClient.config
+        val wasMasterEnabled = lastAppliedConfigVersion >= 0L && lastMasterEnabled
+        lastMasterEnabled = cfg.masterEnabled
         lastAppliedConfigVersion = cfg.configVersion
         if (cfg.permanentBlockMode) {
             val snap = HostBridgeClient.timerSnapshot
@@ -760,6 +1035,18 @@ class TikTokFeedGuard(
             overlayRenderer.removeFloatingPill()
         }
         syncAudioFocusState(force = forceMuteCheck)
+        val act = mainActivityRef?.get()
+        if (TikTokFocusPolicy.shouldResumeOnMasterDisabled(
+                wasMasterEnabled = wasMasterEnabled,
+                isMasterEnabled = cfg.masterEnabled,
+                isMainActivityForeground = isMainActivityForeground,
+                topSafIsHome = lastTopSafIsHome,
+                isCurrentTabFeedContainer = bottomBarGuard.isCurrentTabFeedContainer(act),
+                hasVisibleExcludedOverlay = hasVisibleExcludedRootOnScreen()
+            )
+        ) {
+            audioSilencer.resumePausedEngines()
+        }
     }
 
     private fun ensureBrowseTimersScheduled() {
@@ -834,7 +1121,9 @@ class TikTokFeedGuard(
                         is GateDecision.Block -> {
                             hideHostContent(root, host)
                             overlayRenderer.ensureOverlay(root, cfg, decision)
-                            if (root.isShown && root.hasWindowFocus() && lastTopSafIsHome) {
+                            if (root.isShown && root.hasWindowFocus() && lastTopSafIsHome &&
+                                (root.width <= 0 || visibleWidthOnScreen(root) > 0)
+                            ) {
                                 syncAudioFocusState(force = false)
                             }
                         }
@@ -976,6 +1265,168 @@ class TikTokFeedGuard(
         } catch (_: Throwable) {
             null
         }
+    }
+
+    private fun fragmentBooleanOf(fragment: Any, method: String, defaultVal: Boolean): Boolean = try {
+        (XposedHelpers.callMethod(fragment, method) as? Boolean) ?: defaultVal
+    } catch (_: Throwable) {
+        defaultVal
+    }
+
+    private fun isFragmentHiddenIncludingAncestors(fragment: Any): Boolean {
+        var f: Any? = fragment
+        var guard = 0
+        while (f != null && guard < 16) {
+            guard++
+            if (fragmentBooleanOf(f, "isHidden", defaultVal = false)) return true
+            f = parentFragmentOf(f)
+        }
+        return false
+    }
+
+    private fun isFragmentRemovingOrDetached(fragment: Any): Boolean {
+        var f: Any? = fragment
+        var guard = 0
+        while (f != null && guard < 16) {
+            guard++
+            if (fragmentBooleanOf(f, "isRemoving", defaultVal = false) ||
+                fragmentBooleanOf(f, "isDetached", defaultVal = false) ||
+                !fragmentBooleanOf(f, "isAdded", defaultVal = true)
+            ) {
+                return true
+            }
+            f = parentFragmentOf(f)
+        }
+        return false
+    }
+
+    private fun fragmentUserVisibleHintOf(fragment: Any): Boolean {
+        var f: Any? = fragment
+        var guard = 0
+        while (f != null && guard < 16) {
+            guard++
+            if (!fragmentBooleanOf(f, "getUserVisibleHint", defaultVal = true)) return false
+            f = parentFragmentOf(f)
+        }
+        return true
+    }
+
+    private fun isFragmentAtLeastStarted(fragment: Any): Boolean {
+        if (fragmentBooleanOf(fragment, "isResumed", defaultVal = false)) return true
+        val lcState = try {
+            val lc = XposedHelpers.callMethod(fragment, "getLifecycle")
+            if (lc != null) XposedHelpers.callMethod(lc, "getCurrentState")?.toString() else null
+        } catch (_: Throwable) {
+            null
+        }
+        if (lcState != null) {
+            return lcState == "STARTED" || lcState == "RESUMED"
+        }
+        val inTracked = synchronized(startedNonHomeSafs) { fragment in startedNonHomeSafs }
+        return inTracked || fragmentBooleanOf(fragment, "isVisible", defaultVal = false)
+    }
+
+    private fun resolveLiveTopSafIsHome(
+        activity: Activity?,
+        excludingFragment: Any? = null
+    ): Boolean {
+        val snapshots = collectSafFragmentSnapshots(activity, excludingFragment)
+        val fallback = if (excludingFragment != null) true else lastTopSafIsHome
+        return TikTokFocusPolicy.resolveTopSafIsHome(snapshots, fallbackIsHome = fallback)
+    }
+
+    private fun collectSafFragmentSnapshots(
+        activity: Activity?,
+        excludingFragment: Any?
+    ): List<TikTokFocusPolicy.SafFragmentState> {
+        val out = ArrayList<TikTokFocusPolicy.SafFragmentState>()
+        val seen = Collections.newSetFromMap(IdentityHashMap<Any, Boolean>())
+        var inspectedLiveManager = false
+
+        if (activity != null && !activity.isDestroyed) {
+            val fm = try {
+                XposedHelpers.callMethod(activity, "getSupportFragmentManager")
+            } catch (_: Throwable) {
+                null
+            }
+            if (fm != null) {
+                val rootList = fragmentListOf(fm)
+                if (rootList != null) {
+                    inspectedLiveManager = true
+                    collectSafFromFragmentList(rootList, excludingFragment, seen, out, depth = 0)
+                }
+            }
+        }
+
+        if (!inspectedLiveManager) {
+            val tracked = synchronized(startedNonHomeSafs) { startedNonHomeSafs.toList() }
+            for (f in tracked) {
+                if (f === excludingFragment || !seen.add(f)) continue
+                out.add(buildSafSnapshot(f, isFromStartedSet = true))
+            }
+        }
+        return out
+    }
+
+    private fun collectSafFromFragmentList(
+        fragments: List<*>,
+        excludingFragment: Any?,
+        seen: MutableSet<Any>,
+        out: MutableList<TikTokFocusPolicy.SafFragmentState>,
+        depth: Int
+    ) {
+        if (depth > 4) return
+        for (f in fragments) {
+            if (f == null || f === excludingFragment) continue
+            if (!seen.add(f)) continue
+            val name = f.javaClass.name
+            val isMainRoot = TikTokFeedMatcher.isMainRootFragmentName(name)
+            val isNonHomeSaf = !isMainRoot && isNonHomeSafFragment(f)
+            if (isMainRoot || isNonHomeSaf) {
+                out.add(buildSafSnapshot(f, isFromStartedSet = false))
+            }
+            val isAdded = fragmentBooleanOf(f, "isAdded", defaultVal = true)
+            val isHidden = fragmentBooleanOf(f, "isHidden", defaultVal = false)
+            val isRemoving = fragmentBooleanOf(f, "isRemoving", defaultVal = false)
+            val isDetached = fragmentBooleanOf(f, "isDetached", defaultVal = false)
+            if (isAdded && !isHidden && !isRemoving && !isDetached) {
+                val childFm = try {
+                    XposedHelpers.callMethod(f, "getChildFragmentManager")
+                } catch (_: Throwable) {
+                    null
+                }
+                val children = if (childFm != null) fragmentListOf(childFm) else null
+                if (!children.isNullOrEmpty()) {
+                    collectSafFromFragmentList(children, excludingFragment, seen, out, depth + 1)
+                }
+            }
+        }
+    }
+
+    private fun buildSafSnapshot(f: Any, isFromStartedSet: Boolean): TikTokFocusPolicy.SafFragmentState {
+        val name = f.javaClass.name
+        val isMainRoot = TikTokFeedMatcher.isMainRootFragmentName(name)
+        val isNonHomeSaf = !isMainRoot && isNonHomeSafFragment(f)
+        val isAdded = fragmentBooleanOf(f, "isAdded", defaultVal = true)
+        val isHidden = isFragmentHiddenIncludingAncestors(f)
+        val isRemoving = fragmentBooleanOf(f, "isRemoving", defaultVal = false)
+        val isDetached = fragmentBooleanOf(f, "isDetached", defaultVal = false)
+        val isAtLeastStarted = isFromStartedSet || isFragmentAtLeastStarted(f)
+        return TikTokFocusPolicy.SafFragmentState(
+            isMainRoot = isMainRoot,
+            isNonHomeSaf = isNonHomeSaf,
+            isAdded = isAdded,
+            isHidden = isHidden,
+            isRemoving = isRemoving,
+            isDetached = isDetached,
+            isAtLeastStarted = isAtLeastStarted
+        )
+    }
+
+    private fun fragmentListOf(fm: Any): List<*>? = try {
+        XposedHelpers.callMethod(fm, "getFragments") as? List<*>
+    } catch (_: Throwable) {
+        null
     }
 
     private fun hasHomeContainerAncestor(startParent: Any?): Boolean {

@@ -6,6 +6,7 @@ import de.robv.android.xposed.XC_MethodHook
 import de.robv.android.xposed.XposedBridge
 import de.robv.android.xposed.XposedHelpers
 import io.github.hackwoodl.tiktokfocus.XLog
+import io.github.hackwoodl.tiktokfocus.core.logic.TikTokFocusPolicy
 import java.lang.reflect.Method
 import java.lang.reflect.Modifier
 import java.util.Collections
@@ -29,9 +30,12 @@ class TikTokAudioSilencer {
         private set
 
     private val handleLock = Any()
+    private val engineLock = Any()
     private val activeTtHandles = HashSet<Long>()
     private val savedAudioVolumes = HashMap<Long, Float>()
     private val engines = Collections.newSetFromMap(WeakHashMap<Any, Boolean>())
+    private val pausedTracker = TikTokFocusPolicy.PausedEngineTracker()
+    private val silencerCallingPause = ThreadLocal<Boolean>()
     private val audioTracks = Collections.newSetFromMap(WeakHashMap<AudioTrack, Boolean>())
 
     @Volatile private var ttSetIntValueMethod: Method? = null
@@ -233,38 +237,73 @@ class TikTokAudioSilencer {
                 XposedBridge.hookAllConstructors(clazz, object : XC_MethodHook() {
                     override fun afterHookedMethod(param: MethodHookParam) {
                         val e = param.thisObject ?: return
-                        synchronized(engines) { engines.add(e) }
+                        synchronized(engineLock) { engines.add(e) }
                         if (muted) silenceEngine(e, pause = false)
                     }
                 })
             } catch (_: Throwable) {}
 
             for (m in HookAnchors.TT_VIDEO_ENGINE_CAPTURE_METHODS) {
-                val shouldPauseAfter = m in HookAnchors.TT_VIDEO_ENGINE_PLAYBACK_START_METHODS
+                val isPlaybackStart = m in HookAnchors.TT_VIDEO_ENGINE_PLAYBACK_START_METHODS
                 try {
                     XposedBridge.hookAllMethods(clazz, m, object : XC_MethodHook() {
                         override fun beforeHookedMethod(param: MethodHookParam) {
                             val e = param.thisObject ?: return
-                            synchronized(engines) { engines.add(e) }
+                            synchronized(engineLock) {
+                                engines.add(e)
+                                if (isPlaybackStart) {
+                                    pausedTracker.onPlaybackRequested(e)
+                                }
+                            }
                             if (muted) silenceEngine(e, pause = false)
                         }
 
                         override fun afterHookedMethod(param: MethodHookParam) {
                             val e = param.thisObject ?: return
-                            if (muted) silenceEngine(e, pause = shouldPauseAfter)
+                            if (muted) silenceEngine(e, pause = isPlaybackStart)
                         }
                     })
                 } catch (_: Throwable) {}
             }
 
             try {
-                XposedBridge.hookAllMethods(clazz, "release", object : XC_MethodHook() {
+                XposedBridge.hookAllMethods(clazz, "pause", object : XC_MethodHook() {
                     override fun beforeHookedMethod(param: MethodHookParam) {
+                        if (silencerCallingPause.get() == true) return
                         val e = param.thisObject ?: return
-                        synchronized(engines) { engines.remove(e) }
+                        synchronized(engineLock) {
+                            pausedTracker.onHostPausedOrStopped(e)
+                        }
                     }
                 })
             } catch (_: Throwable) {}
+
+            for (stopMethod in HookAnchors.TT_VIDEO_ENGINE_STOP_METHODS) {
+                try {
+                    XposedBridge.hookAllMethods(clazz, stopMethod, object : XC_MethodHook() {
+                        override fun beforeHookedMethod(param: MethodHookParam) {
+                            val e = param.thisObject ?: return
+                            synchronized(engineLock) {
+                                pausedTracker.onHostPausedOrStopped(e)
+                            }
+                        }
+                    })
+                } catch (_: Throwable) {}
+            }
+
+            for (relMethod in HookAnchors.TT_VIDEO_ENGINE_RELEASE_METHODS) {
+                try {
+                    XposedBridge.hookAllMethods(clazz, relMethod, object : XC_MethodHook() {
+                        override fun beforeHookedMethod(param: MethodHookParam) {
+                            val e = param.thisObject ?: return
+                            synchronized(engineLock) {
+                                engines.remove(e)
+                                pausedTracker.onReleased(e)
+                            }
+                        }
+                    })
+                } catch (_: Throwable) {}
+            }
 
             // Also hook unobfuscated setIsMute / setMute / setVolume if present on future/regional builds
             for (m in listOf("setIsMute", "setMute", "setMuted")) {
@@ -325,6 +364,33 @@ class TikTokAudioSilencer {
         }
     }
 
+    /**
+     * Resumes the most recently active playback engine paused by this silencer.
+     * MUST only be invoked on explicit "Take a Break" (startBrowseSession) or when disabling
+     * masterEnabled while actively on a feed; never called from restoreAll() on Inbox / Profile / Search.
+     */
+    fun resumePausedEngines() {
+        if (muted) return
+        val candidates = synchronized(engineLock) {
+            pausedTracker.drainEnginesToResume()
+        }
+        for (engine in candidates) {
+            unsilenceEngine(engine)
+            var resumed = false
+            try {
+                XposedHelpers.callMethod(engine, "play")
+                resumed = true
+            } catch (_: Throwable) {}
+            if (!resumed) {
+                try {
+                    XposedHelpers.callMethod(engine, "start")
+                    resumed = true
+                } catch (_: Throwable) {}
+            }
+            if (resumed) break
+        }
+    }
+
     private fun enforceMuteAll() {
         synchronized(handleLock) {
             for (h in activeTtHandles) {
@@ -369,7 +435,21 @@ class TikTokAudioSilencer {
             engineSetVolumeMethod?.invoke(engine, 0f, 0f)
         } catch (_: Throwable) {}
         if (pause) {
-            try { XposedHelpers.callMethod(engine, "pause") } catch (_: Throwable) {}
+            val prev = silencerCallingPause.get() == true
+            silencerCallingPause.set(true)
+            var pausedOk = false
+            try {
+                XposedHelpers.callMethod(engine, "pause")
+                pausedOk = true
+            } catch (_: Throwable) {
+            } finally {
+                silencerCallingPause.set(prev)
+            }
+            if (pausedOk) {
+                synchronized(engineLock) {
+                    pausedTracker.onSilencerPaused(engine)
+                }
+            }
         }
     }
 
@@ -395,7 +475,7 @@ class TikTokAudioSilencer {
     }
 
     private fun snapshotEngines(): List<Any> = try {
-        synchronized(engines) { engines.toList() }
+        synchronized(engineLock) { engines.toList() }
     } catch (_: Throwable) {
         emptyList()
     }
