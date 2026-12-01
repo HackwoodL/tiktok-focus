@@ -203,8 +203,13 @@ class TikTokFeedGuard(
                         HostBridgeClient.refreshConfigIfNeeded(bypassThrottle = true)
                         applyForceLockIfRequested()
                         settleIfExpiredUnsettled()
+                        bottomBarGuard.flushColdBootTabDelayIfNeeded()
                         bottomBarGuard.syncForActivity(act)
-                        act.window?.decorView?.post { bottomBarGuard.syncForActivity(act) }
+                        act.window?.decorView?.post {
+                            bottomBarGuard.flushColdBootTabDelayIfNeeded()
+                            bottomBarGuard.syncForActivity(act)
+                            syncAudioFocusState(force = false)
+                        }
                         refreshAllTrackedRoots(forceMuteCheck = true)
                     } catch (t: Throwable) {
                         XLog.e("Activity#onResume 焦点同步异常（已忽略）", t)
@@ -555,10 +560,17 @@ class TikTokFeedGuard(
             bottomBarGuard.syncTracked()
         }
 
-        if (isResume && TikTokFeedMatcher.isHomeContainerName(fragName)) {
+        if (TikTokFeedMatcher.isHomeContainerName(fragName)) {
             if (!isHidden && !isTearingDown) {
-                refreshAllTrackedRoots(forceMuteCheck = true)
-                schedulePostSwipeAudioSync()
+                bottomBarGuard.flushColdBootTabDelayIfNeeded()
+                root.post {
+                    bottomBarGuard.flushColdBootTabDelayIfNeeded()
+                    bottomBarGuard.syncForActivity(hostActivity ?: mainActivityRef?.get())
+                }
+                if (isResume) {
+                    refreshAllTrackedRoots(forceMuteCheck = true)
+                    schedulePostSwipeAudioSync()
+                }
             }
             return
         }
@@ -744,6 +756,7 @@ class TikTokFeedGuard(
                 hideHostContent(root, host)
                 overlayRenderer.ensureOverlay(root, config, decision)
                 if (isForegroundEvent || isMainActivityForeground) {
+                    bottomBarGuard.flushColdBootTabDelayIfNeeded()
                     syncAudioFocusState(force = isForegroundEvent)
                 }
                 if (isForegroundEvent) {
@@ -770,7 +783,7 @@ class TikTokFeedGuard(
             true
         }
         val visibleExcluded = isMainActivityForeground && topIsHome && isFeedTab && hasVisibleExcludedRootOnScreen()
-        val isGateBlocked = if (cfg.masterEnabled && cfg.mutePlayer && isMainActivityForeground && topIsHome && isFeedTab && !visibleExcluded) {
+        val isGateBlocked = if (cfg.masterEnabled && isMainActivityForeground && topIsHome && isFeedTab && !visibleExcluded) {
             evaluateNow() is GateDecision.Block
         } else {
             false
@@ -793,6 +806,18 @@ class TikTokFeedGuard(
             TikTokFocusPolicy.AudioFocusAction.MUTE -> audioSilencer.setMuted(true, force = force)
             TikTokFocusPolicy.AudioFocusAction.UNMUTE -> audioSilencer.setMuted(false, force = force)
             TikTokFocusPolicy.AudioFocusAction.KEEP -> {}
+        }
+
+        if (TikTokFocusPolicy.shouldEnsureBottomBarVisible(
+                masterEnabled = cfg.masterEnabled,
+                isMainActivityForeground = isMainActivityForeground,
+                topSafIsHome = topIsHome,
+                isCurrentTabFeedContainer = isFeedTab,
+                hasVisibleExcludedOverlay = visibleExcluded,
+                isGateBlocked = isGateBlocked
+            )
+        ) {
+            bottomBarGuard.ensureBottomBarVisibleWhileBlocked(act)
         }
     }
 

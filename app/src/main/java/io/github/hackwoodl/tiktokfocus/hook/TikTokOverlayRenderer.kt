@@ -119,7 +119,6 @@ class TikTokOverlayRenderer(
             setBackgroundColor(Color.BLACK)
             isClickable = true
             isFocusable = true
-            elevation = dpf(16f)
             setPadding(0, 0, 0, dp(56))
         }
 

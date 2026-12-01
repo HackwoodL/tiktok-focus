@@ -1,6 +1,8 @@
 package io.github.hackwoodl.tiktokfocus.hook
 
 import android.app.Activity
+import android.os.Looper
+import android.os.SystemClock
 import android.view.View
 import android.view.ViewGroup
 import android.widget.LinearLayout
@@ -13,6 +15,7 @@ import io.github.hackwoodl.tiktokfocus.XLog
 import io.github.hackwoodl.tiktokfocus.core.logic.BottomTabKind
 import io.github.hackwoodl.tiktokfocus.core.logic.TikTokBottomBarMatcher
 import io.github.hackwoodl.tiktokfocus.core.logic.TikTokFeedMatcher
+import io.github.hackwoodl.tiktokfocus.core.logic.TikTokFocusPolicy
 import io.github.hackwoodl.tiktokfocus.core.model.ModuleConfig
 import java.lang.ref.WeakReference
 import java.lang.reflect.Modifier
@@ -43,10 +46,189 @@ class TikTokBottomBarGuard {
     @Volatile private var cachedBottomContainerRef: WeakReference<ViewGroup>? = null
     @Volatile private var currentBottomTabTag: String = TikTokBottomBarMatcher.TAG_HOME
     @Volatile private var lastNotifiedTabTag: String? = null
+    @Volatile private var businessModuleServiceClass: Class<*>? = null
+    @Volatile private var businessModuleServiceInstance: Any? = null
+    @Volatile private var lastTabDelayFlushMono: Long = 0L
 
     fun install(classLoader: ClassLoader) {
+        installColdBootTabDelayGuard(classLoader)
         installBottomTabNodeHook(classLoader)
         installFragmentTabHostHook(classLoader)
+    }
+
+    /**
+     * Prevents TikTok's cold-boot tab UI deferral (optimize_boot_perf_delay_tab_ui_bottom /
+     * optimize_boot_perf_delay_tab_logo_black_4440) from leaving the bottom nav bar blank black
+     * when our shield pauses/hides the first For You video before first-frame render fires.
+     *
+     * Uses unobfuscated public TikTok classes and signature-based hooks only:
+     * 1. Hooks IColdBootTabDelayAppDiff$DowngradeInstance ()Z -> false and (J)J -> 0L while
+     *    masterEnabled is active so bottom & top tabs build synchronously on frame 0;
+     * 2. Caches BusinessModuleServiceImpl so flushColdBootTabDelayIfNeeded() can invoke
+     *    notifyTabDelayRunsIfNeeded() if any other branch still queued deferred tab tasks.
+     */
+    private fun installColdBootTabDelayGuard(classLoader: ClassLoader) {
+        businessModuleServiceClass = XposedHelpers.findClassIfExists(
+            HookAnchors.BUSINESS_MODULE_SERVICE_IMPL_CLASS,
+            classLoader
+        )
+        val diffImplCls = XposedHelpers.findClassIfExists(
+            HookAnchors.COLD_BOOT_TAB_DELAY_DIFF_IMPL_CLASS,
+            classLoader
+        )
+        if (diffImplCls == null) {
+            XLog.d("未找到 IColdBootTabDelayAppDiff\$DowngradeInstance（将依赖 notifyTabDelayRunsIfNeeded 兜底）")
+            return
+        }
+        try {
+            var hookedBool = 0
+            var hookedLong = 0
+            for (m in diffImplCls.declaredMethods) {
+                val mods = m.modifiers
+                if (Modifier.isStatic(mods) || Modifier.isAbstract(mods) || m.isSynthetic || m.isBridge) continue
+                val params = m.parameterTypes
+                when {
+                    params.isEmpty() && m.returnType == Boolean::class.javaPrimitiveType -> {
+                        XposedBridge.hookMethod(m, object : XC_MethodHook() {
+                            override fun beforeHookedMethod(param: MethodHookParam) {
+                                if (HostBridgeClient.config.masterEnabled) {
+                                    param.result = false
+                                }
+                            }
+                        })
+                        hookedBool++
+                    }
+                    params.size == 1 && params[0] == Long::class.javaPrimitiveType &&
+                        m.returnType == Long::class.javaPrimitiveType -> {
+                        XposedBridge.hookMethod(m, object : XC_MethodHook() {
+                            override fun beforeHookedMethod(param: MethodHookParam) {
+                                if (HostBridgeClient.config.masterEnabled) {
+                                    param.result = 0L
+                                }
+                            }
+                        })
+                        hookedLong++
+                    }
+                }
+            }
+            XLog.i("已挂冷启动底栏防延迟 Hook (bool=$hookedBool, long=$hookedLong)")
+        } catch (t: Throwable) {
+            XLog.e("挂载冷启动底栏防延迟 Hook 失败（已忽略）", t)
+        }
+    }
+
+    /**
+     * Proactively flushes TikTok's deferred cold-boot tab UI queue via the unobfuscated
+     * BusinessModuleServiceImpl.notifyTabDelayRunsIfNeeded() API on the main thread.
+     */
+    fun flushColdBootTabDelayIfNeeded(force: Boolean = false) {
+        if (!HostBridgeClient.config.masterEnabled) return
+        if (Looper.myLooper() != Looper.getMainLooper()) return
+        if (!force && snapshotTrackedTabs().isNotEmpty()) return
+        val nowMono = SystemClock.elapsedRealtime()
+        if (!force && nowMono - lastTabDelayFlushMono < FLUSH_THROTTLE_MS) return
+        lastTabDelayFlushMono = nowMono
+
+        val svcCls = businessModuleServiceClass ?: return
+        try {
+            val svc = businessModuleServiceInstance ?: XposedHelpers.newInstance(svcCls).also {
+                businessModuleServiceInstance = it
+            }
+            val enabled = (XposedHelpers.callMethod(svc, "isColdBootTabDelayEnabled") as? Boolean) ?: false
+            if (enabled) {
+                XposedHelpers.callMethod(svc, "notifyTabDelayRunsIfNeeded")
+                if (HostBridgeClient.config.diagnosticEnabled) {
+                    XLog.i("已主动冲刷 TikTok 冷启动延迟底栏/顶栏 UI 队列")
+                }
+            }
+        } catch (_: Throwable) {}
+    }
+
+    /**
+     * Ensures the bottom navigation bar container (X.05Dk and its bar-height wrapper) stays
+     * VISIBLE with full opacity whenever the user is viewing a shielded Home screen.
+     */
+    fun ensureBottomBarVisibleWhileBlocked(activity: Activity? = null) {
+        if (!HostBridgeClient.config.masterEnabled) return
+        val act = activity ?: cachedActivityRef?.get()
+        if (snapshotTrackedTabs().isEmpty()) {
+            flushColdBootTabDelayIfNeeded()
+            if (act != null && !act.isDestroyed && !act.isFinishing) {
+                discoverBottomBarFallback(act)
+            }
+        }
+        val container = resolveBottomContainerAnyVisibility() ?: return
+        val screenH = try {
+            container.resources.displayMetrics.heightPixels
+        } catch (_: Throwable) {
+            0
+        }
+        try {
+            var changed = false
+            if (container.visibility != View.VISIBLE) {
+                container.visibility = View.VISIBLE
+                changed = true
+            }
+            if (container.alpha < 0.99f) {
+                container.alpha = 1f
+                changed = true
+            }
+            if (container.translationY != 0f) {
+                container.translationY = 0f
+                changed = true
+            }
+
+            // Also ensure immediate bar-sized wrappers (e.g., LX/07aJ & its inner FrameLayout)
+            // are visible without ever touching full-screen containers like VideoSeekBarMaskView.
+            var parentView = container.parent as? ViewGroup
+            var levels = 0
+            while (parentView != null && levels < 2) {
+                levels++
+                val measuredH = parentView.height
+                val lpH = parentView.layoutParams?.height ?: 0
+                val isBarSized = if (measuredH > 0) {
+                    TikTokFocusPolicy.isBottomBarSizedContainer(measuredH, screenH)
+                } else {
+                    lpH > 0 && TikTokFocusPolicy.isBottomBarSizedContainer(lpH, screenH)
+                }
+                if (!isBarSized) break
+                if (parentView.visibility != View.VISIBLE) {
+                    parentView.visibility = View.VISIBLE
+                    changed = true
+                }
+                if (parentView.alpha < 0.99f) {
+                    parentView.alpha = 1f
+                    changed = true
+                }
+                if (parentView.translationY != 0f) {
+                    parentView.translationY = 0f
+                    changed = true
+                }
+                parentView = parentView.parent as? ViewGroup
+            }
+
+            // Rescue any visible non-hidden tab child stuck at alpha == 0f without ever
+            // revealing host tabs that TikTok itself intentionally kept GONE.
+            val cfg = HostBridgeClient.config
+            for ((tag, tabView) in snapshotTrackedTabs()) {
+                val kind = (tabView.getTag(HookAnchors.KEY_TAB_KIND) as? BottomTabKind)
+                    ?: TikTokBottomBarMatcher.classifyTab(tag, tabView.contentDescription?.toString(), extractVisibleLabel(tabView))
+                if (!TikTokBottomBarMatcher.shouldHideTab(kind, cfg) &&
+                    tabView.visibility == View.VISIBLE &&
+                    tabView.alpha < 0.05f
+                ) {
+                    tabView.alpha = 1f
+                    changed = true
+                }
+            }
+
+            if (changed) {
+                container.requestLayout()
+                if (cfg.diagnosticEnabled) {
+                    XLog.i("已强制恢复首页屏蔽态底栏容器可见性")
+                }
+            }
+        } catch (_: Throwable) {}
     }
 
     private fun installBottomTabNodeHook(classLoader: ClassLoader) {
@@ -149,6 +331,7 @@ class TikTokBottomBarGuard {
         }
 
         if (snapshotTrackedTabs().isEmpty()) {
+            flushColdBootTabDelayIfNeeded()
             discoverBottomBarFallback(act)
         }
 
@@ -437,6 +620,20 @@ class TikTokBottomBarGuard {
         return null
     }
 
+    private fun resolveBottomContainerAnyVisibility(): ViewGroup? {
+        val c = cachedBottomContainerRef?.get()
+        if (c != null && c.isAttachedToWindow) return c
+        for ((_, v) in snapshotTrackedTabs()) {
+            if (!v.isAttachedToWindow) continue
+            val p = v.parent as? ViewGroup
+            if (p != null && p.isAttachedToWindow) {
+                cachedBottomContainerRef = WeakReference(p)
+                return p
+            }
+        }
+        return null
+    }
+
     private fun resolveVisibleBottomContainer(): View? {
         val c = cachedBottomContainerRef?.get()
         if (c != null && c.isAttachedToWindow && c.visibility == View.VISIBLE) return c
@@ -485,5 +682,9 @@ class TikTokBottomBarGuard {
             }
         }
         return null
+    }
+
+    companion object {
+        private const val FLUSH_THROTTLE_MS = 400L
     }
 }

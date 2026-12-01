@@ -27,6 +27,14 @@ object HookAnchors {
     const val BOTTOM_TAB_NODE_CLASS = "com.ss.android.ugc.aweme.hometab.base.BottomTabNode"
     const val FRAGMENT_TAB_HOST_CLASS = "com.ss.android.ugc.aweme.ui.FragmentTabHost"
 
+    // Verified cold-boot tab UI deferral classes in TikTok v47.9.3 DEX
+    // (TikTok defers building Home/Friends/+/Inbox/Profile until first video frame renders,
+    // which can stall when our shield hides/pauses the first For You video on cold start)
+    const val COLD_BOOT_TAB_DELAY_DIFF_IMPL_CLASS =
+        "com.ss.android.ugc.aweme.strategy.appdiff.IColdBootTabDelayAppDiff\$DowngradeInstance"
+    const val BUSINESS_MODULE_SERVICE_IMPL_CLASS =
+        "com.ss.android.ugc.aweme.services.BusinessModuleServiceImpl"
+
     // Safe high-byte View.setTag keys ((key ushr 24) >= 2)
     const val KEY_OVERLAY_REF = 0x0F000001
     const val KEY_KEEPER = 0x0F000002

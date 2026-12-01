@@ -160,6 +160,35 @@ object TikTokFocusPolicy {
             !hasVisibleExcludedOverlay
 
     /**
+     * Returns true when the user is viewing a shielded Home feed and the bottom navigation bar
+     * container MUST remain visible (preventing splash / clean-mode / cold-boot animations from
+     * leaving the bottom bar blacked out while the feed shield is active).
+     */
+    fun shouldEnsureBottomBarVisible(
+        masterEnabled: Boolean,
+        isMainActivityForeground: Boolean,
+        topSafIsHome: Boolean,
+        isCurrentTabFeedContainer: Boolean,
+        hasVisibleExcludedOverlay: Boolean,
+        isGateBlocked: Boolean
+    ): Boolean =
+        masterEnabled &&
+            isMainActivityForeground &&
+            topSafIsHome &&
+            isCurrentTabFeedContainer &&
+            !hasVisibleExcludedOverlay &&
+            isGateBlocked
+
+    /**
+     * Guardrail ensuring bottom-bar container visibility restoration only ever touches the
+     * bottom-bar container and its immediate bar-height wrapper (never full-screen root shells).
+     */
+    fun isBottomBarSizedContainer(heightPx: Int, screenHeightPx: Int): Boolean {
+        if (heightPx <= 0 || screenHeightPx <= 0) return false
+        return heightPx <= (screenHeightPx * 0.22f).toInt().coerceAtLeast(1)
+    }
+
+    /**
      * WeakHashMap-backed tracker for TTVideoEngine instances paused by the silencer.
      * Distinguishes engines that actually requested playback from preloaded-only or host-paused engines
      * so resuming on "Take a Break" never starts preloaded offscreen videos.

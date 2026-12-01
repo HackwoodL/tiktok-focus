@@ -454,4 +454,44 @@ class TikTokFocusPolicyTest {
         assertEquals(0, tracker.pausedCount())
         assertTrue(tracker.drainEnginesToResume().isEmpty())
     }
+
+    @Test
+    fun bottomBarVisibilityGuardOnlyActivatesOnBlockedHomeAndRespectsBarSize() {
+        // Blocked Home feed -> MUST keep bottom bar container visible
+        assertTrue(
+            TikTokFocusPolicy.shouldEnsureBottomBarVisible(
+                masterEnabled = true,
+                isMainActivityForeground = true,
+                topSafIsHome = true,
+                isCurrentTabFeedContainer = true,
+                hasVisibleExcludedOverlay = false,
+                isGateBlocked = true
+            )
+        )
+        // Take a Break (not blocked) -> allow TikTok clear mode / animations natively
+        assertFalse(
+            TikTokFocusPolicy.shouldEnsureBottomBarVisible(
+                masterEnabled = true,
+                isMainActivityForeground = true,
+                topSafIsHome = true,
+                isCurrentTabFeedContainer = true,
+                hasVisibleExcludedOverlay = false,
+                isGateBlocked = false
+            )
+        )
+        // Master disabled, backgrounded, non-home SAF, Inbox/Profile tab, or Excluded overlay -> false
+        assertFalse(TikTokFocusPolicy.shouldEnsureBottomBarVisible(false, true, true, true, false, true))
+        assertFalse(TikTokFocusPolicy.shouldEnsureBottomBarVisible(true, false, true, true, false, true))
+        assertFalse(TikTokFocusPolicy.shouldEnsureBottomBarVisible(true, true, false, true, false, true))
+        assertFalse(TikTokFocusPolicy.shouldEnsureBottomBarVisible(true, true, true, false, false, true))
+        assertFalse(TikTokFocusPolicy.shouldEnsureBottomBarVisible(true, true, true, true, true, true))
+
+        // Bar-sized container bounds: 150px bar on 2400px screen -> true; 2400px VideoSeekBarMaskView -> false
+        assertTrue(TikTokFocusPolicy.isBottomBarSizedContainer(150, 2400))
+        assertTrue(TikTokFocusPolicy.isBottomBarSizedContainer(528, 2400))
+        assertFalse(TikTokFocusPolicy.isBottomBarSizedContainer(2400, 2400))
+        assertFalse(TikTokFocusPolicy.isBottomBarSizedContainer(800, 2400))
+        assertFalse(TikTokFocusPolicy.isBottomBarSizedContainer(0, 2400))
+        assertFalse(TikTokFocusPolicy.isBottomBarSizedContainer(-1, 2400))
+    }
 }
