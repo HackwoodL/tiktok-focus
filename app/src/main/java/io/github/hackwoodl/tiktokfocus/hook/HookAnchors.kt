@@ -46,6 +46,7 @@ object HookAnchors {
     const val KEY_BOTTOM_BAR_GUARDED = 0x0F000008
     const val KEY_TAB_TAG = 0x0F000009
     const val KEY_TAB_KIND = 0x0F00000A
+    const val KEY_DUMPED = 0x0F00000B
 
     const val OVERLAY_TAG = "tiktok_focus_overlay"
     const val MAX_TREE_DEPTH = 48

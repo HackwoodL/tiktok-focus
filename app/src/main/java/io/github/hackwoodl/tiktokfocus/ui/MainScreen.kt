@@ -137,7 +137,8 @@ fun MainScreen(
                         launcherIconHidden = launcherIconHidden,
                         onSelectLanguage = { onUpdateConfig(config.copy(language = it)) },
                         onToggleLauncherIconHidden = onToggleLauncherIconHidden,
-                        onToggleDiagnostic = { onUpdateConfig(config.copy(diagnosticEnabled = it)) },
+                        onSelectLogMode = { onUpdateConfig(config.copy(logMode = it)) },
+                        onSelectLogMaxEntries = { onUpdateConfig(config.copy(logMaxEntries = it)) },
                         onClearStats = onClearStats
                     )
                 }

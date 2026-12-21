@@ -9,7 +9,7 @@ An LSPosed / Xposed self-discipline module for TikTok (`com.zhiliaoapp.musically
 - **Pure-Black Shield & Zero-Leak Mute**: Locally blacks out (`#000000`) For You, Following (optional hot-toggleable allowlist, off by default), Friends, Shop, LIVE, STEM, and Explore feeds while keeping the bottom navigation bar visible on launch. Multi-layer player + AudioTrack muting stops cold-start audio leaks and restores sound immediately when opening Search, Inbox, Profile, or a single video.
 - **Timed Breaks / Permanent Block**: Default 15 min break (5 / 10 / 15 min or custom up to 30 min) followed by a 2h mandatory cooldown with one-tap early lock, or enable Permanent Block Mode to remove break access completely.
 - **Optional Limits & Bottom-Bar Cleanup**: Daily quota cap, scheduled curfew, and independent bottom-bar toggles to hide Friends / Shop / `+` / Inbox (all off by default; Home and Profile are always kept, and hiding the active tab switches back to Home).
-- **Zero-Restart Sync**: Material 3 interface with EN/ZH switching and instant live hot-sync over local Binder IPC.
+- **Zero-Autostart Sync & Configurable Logging**: Material 3 interface with EN/ZH switching, zero-autostart live config sync via LSPosed `XSharedPreferences`, and configurable logging policy (Off / Errors only / Verbose with entry cap).
 
 ## Usage
 

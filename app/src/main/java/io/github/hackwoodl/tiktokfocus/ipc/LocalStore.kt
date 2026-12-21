@@ -3,9 +3,7 @@ package io.github.hackwoodl.tiktokfocus.ipc
 import android.content.Context
 import android.content.SharedPreferences
 import io.github.hackwoodl.tiktokfocus.core.logic.DisciplineEngine
-import io.github.hackwoodl.tiktokfocus.core.model.AppLanguage
 import io.github.hackwoodl.tiktokfocus.core.model.DailyUsageRecord
-import io.github.hackwoodl.tiktokfocus.core.model.FloatingPillMode
 import io.github.hackwoodl.tiktokfocus.core.model.HeartbeatInfo
 import io.github.hackwoodl.tiktokfocus.core.model.ModuleConfig
 import io.github.hackwoodl.tiktokfocus.core.model.SessionLogEntry
@@ -17,45 +15,42 @@ import org.json.JSONObject
 class LocalStore(context: Context) {
 
     private val appContext = context.applicationContext
-    private val configPrefs: SharedPreferences =
-        appContext.getSharedPreferences(ModuleConfig.PREFS_NAME, Context.MODE_PRIVATE)
+    private val prefsOpenResult: Pair<SharedPreferences, Boolean> = openConfigPrefs(appContext)
+    private val configPrefs: SharedPreferences = prefsOpenResult.first
+    val isWorldReadableConfigActive: Boolean = prefsOpenResult.second
     private val statsPrefs: SharedPreferences =
         appContext.getSharedPreferences(STATS_PREFS_NAME, Context.MODE_PRIVATE)
 
+    init {
+        ensureWorldReadablePermissionsIfNeeded()
+    }
+
+    @Suppress("DEPRECATION")
+    private fun openConfigPrefs(ctx: Context): Pair<SharedPreferences, Boolean> = try {
+        ctx.getSharedPreferences(ModuleConfig.PREFS_NAME, Context.MODE_WORLD_READABLE) to true
+    } catch (_: SecurityException) {
+        ctx.getSharedPreferences(ModuleConfig.PREFS_NAME, Context.MODE_PRIVATE) to false
+    } catch (_: Throwable) {
+        ctx.getSharedPreferences(ModuleConfig.PREFS_NAME, Context.MODE_PRIVATE) to false
+    }
+
     @Synchronized
-    fun readConfig(): ModuleConfig = ModuleConfig(
-        masterEnabled = configPrefs.getBoolean(BridgeContract.KEY_MASTER_ENABLED, ModuleConfig.DEFAULT_MASTER_ENABLED),
-        allowFollowTab = configPrefs.getBoolean(BridgeContract.KEY_ALLOW_FOLLOW_TAB, ModuleConfig.DEFAULT_ALLOW_FOLLOW_TAB),
-        mutePlayer = configPrefs.getBoolean(BridgeContract.KEY_MUTE_PLAYER, ModuleConfig.DEFAULT_MUTE_PLAYER),
-        hideFriendsTab = configPrefs.getBoolean(BridgeContract.KEY_HIDE_FRIENDS_TAB, ModuleConfig.DEFAULT_HIDE_FRIENDS_TAB),
-        hideShopTab = configPrefs.getBoolean(BridgeContract.KEY_HIDE_SHOP_TAB, ModuleConfig.DEFAULT_HIDE_SHOP_TAB),
-        hidePublishButton = configPrefs.getBoolean(BridgeContract.KEY_HIDE_PUBLISH_BUTTON, ModuleConfig.DEFAULT_HIDE_PUBLISH_BUTTON),
-        hideInboxTab = configPrefs.getBoolean(BridgeContract.KEY_HIDE_INBOX_TAB, ModuleConfig.DEFAULT_HIDE_INBOX_TAB),
-        showHint = configPrefs.getBoolean(BridgeContract.KEY_SHOW_HINT, ModuleConfig.DEFAULT_SHOW_HINT),
-        customQuote = configPrefs.getString(BridgeContract.KEY_CUSTOM_QUOTE, ModuleConfig.DEFAULT_QUOTE) ?: ModuleConfig.DEFAULT_QUOTE,
-        showQuotaOnOverlay = configPrefs.getBoolean(BridgeContract.KEY_SHOW_QUOTA_ON_OVERLAY, ModuleConfig.DEFAULT_SHOW_QUOTA_ON_OVERLAY),
+    private fun ensureWorldReadablePermissionsIfNeeded() {
+        if (!isWorldReadableConfigActive) return
+        if (configPrefs.getBoolean(KEY_WORLD_READABLE_MIGRATED, false)) return
+        try {
+            // Flush once synchronously when first opened under LSPosed New XSharedPreferences
+            // (without bumping configVersion) so legacy 0660 prefs XML upgrades to 0664 immediately.
+            val current = readConfig()
+            val editor = configPrefs.edit()
+            BridgeContract.writeConfigToEditor(editor, current)
+            editor.putBoolean(KEY_WORLD_READABLE_MIGRATED, true)
+            editor.commit()
+        } catch (_: Throwable) {}
+    }
 
-        timerEnabled = configPrefs.getBoolean(BridgeContract.KEY_TIMER_ENABLED, ModuleConfig.DEFAULT_TIMER_ENABLED),
-        defaultSessionMinutes = configPrefs.getInt(BridgeContract.KEY_DEFAULT_SESSION_MIN, ModuleConfig.DEFAULT_SESSION_MIN),
-        maxSessionMinutes = configPrefs.getInt(BridgeContract.KEY_MAX_SESSION_MIN, ModuleConfig.DEFAULT_MAX_SESSION_MIN),
-        cooldownMinutes = configPrefs.getInt(BridgeContract.KEY_COOLDOWN_MIN, ModuleConfig.DEFAULT_COOLDOWN_MIN),
-        remindEnabled = configPrefs.getBoolean(BridgeContract.KEY_REMIND_ENABLED, ModuleConfig.DEFAULT_REMIND_ENABLED),
-        floatingPillMode = FloatingPillMode.fromId(configPrefs.getString(BridgeContract.KEY_FLOATING_PILL_MODE, null)),
-
-        dailyLimitEnabled = configPrefs.getBoolean(BridgeContract.KEY_DAILY_LIMIT_ENABLED, ModuleConfig.DEFAULT_DAILY_LIMIT_ENABLED),
-        dailyMaxMinutes = configPrefs.getInt(BridgeContract.KEY_DAILY_MAX_MIN, ModuleConfig.DEFAULT_DAILY_MAX_MIN),
-        dailyMaxSessions = configPrefs.getInt(BridgeContract.KEY_DAILY_MAX_SESSIONS, ModuleConfig.DEFAULT_DAILY_MAX_SESSIONS),
-        dayResetHour = configPrefs.getInt(BridgeContract.KEY_DAY_RESET_HOUR, ModuleConfig.DEFAULT_DAY_RESET_HOUR),
-
-        curfewEnabled = configPrefs.getBoolean(BridgeContract.KEY_CURFEW_ENABLED, ModuleConfig.DEFAULT_CURFEW_ENABLED),
-        curfewStartMinute = configPrefs.getInt(BridgeContract.KEY_CURFEW_START_MIN, ModuleConfig.DEFAULT_CURFEW_START_MIN),
-        curfewEndMinute = configPrefs.getInt(BridgeContract.KEY_CURFEW_END_MIN, ModuleConfig.DEFAULT_CURFEW_END_MIN),
-
-        language = AppLanguage.fromId(configPrefs.getString(BridgeContract.KEY_APP_LANGUAGE, null)),
-        diagnosticEnabled = configPrefs.getBoolean(BridgeContract.KEY_DIAGNOSTIC, ModuleConfig.DEFAULT_DIAGNOSTIC),
-        forceLockRequestedAtMs = configPrefs.getLong(BridgeContract.KEY_FORCE_LOCK_AT_MS, 0L),
-        configVersion = configPrefs.getLong(BridgeContract.KEY_CONFIG_VERSION, 1L)
-    ).sanitized()
+    @Synchronized
+    fun readConfig(): ModuleConfig = BridgeContract.prefsToConfig(configPrefs)
 
     @Synchronized
     fun readConfigVersion(): Long = configPrefs.getLong(BridgeContract.KEY_CONFIG_VERSION, 1L)
@@ -64,35 +59,12 @@ class LocalStore(context: Context) {
     fun writeConfig(updated: ModuleConfig): ModuleConfig {
         val nextVersion = readConfigVersion() + 1L
         val clean = updated.sanitized().copy(configVersion = nextVersion)
-        configPrefs.edit()
-            .putBoolean(BridgeContract.KEY_MASTER_ENABLED, clean.masterEnabled)
-            .putBoolean(BridgeContract.KEY_ALLOW_FOLLOW_TAB, clean.allowFollowTab)
-            .putBoolean(BridgeContract.KEY_MUTE_PLAYER, clean.mutePlayer)
-            .putBoolean(BridgeContract.KEY_HIDE_FRIENDS_TAB, clean.hideFriendsTab)
-            .putBoolean(BridgeContract.KEY_HIDE_SHOP_TAB, clean.hideShopTab)
-            .putBoolean(BridgeContract.KEY_HIDE_PUBLISH_BUTTON, clean.hidePublishButton)
-            .putBoolean(BridgeContract.KEY_HIDE_INBOX_TAB, clean.hideInboxTab)
-            .putBoolean(BridgeContract.KEY_SHOW_HINT, clean.showHint)
-            .putString(BridgeContract.KEY_CUSTOM_QUOTE, clean.customQuote)
-            .putBoolean(BridgeContract.KEY_SHOW_QUOTA_ON_OVERLAY, clean.showQuotaOnOverlay)
-            .putBoolean(BridgeContract.KEY_TIMER_ENABLED, clean.timerEnabled)
-            .putInt(BridgeContract.KEY_DEFAULT_SESSION_MIN, clean.defaultSessionMinutes)
-            .putInt(BridgeContract.KEY_MAX_SESSION_MIN, clean.maxSessionMinutes)
-            .putInt(BridgeContract.KEY_COOLDOWN_MIN, clean.cooldownMinutes)
-            .putBoolean(BridgeContract.KEY_REMIND_ENABLED, clean.remindEnabled)
-            .putString(BridgeContract.KEY_FLOATING_PILL_MODE, clean.floatingPillMode.id)
-            .putBoolean(BridgeContract.KEY_DAILY_LIMIT_ENABLED, clean.dailyLimitEnabled)
-            .putInt(BridgeContract.KEY_DAILY_MAX_MIN, clean.dailyMaxMinutes)
-            .putInt(BridgeContract.KEY_DAILY_MAX_SESSIONS, clean.dailyMaxSessions)
-            .putInt(BridgeContract.KEY_DAY_RESET_HOUR, clean.dayResetHour)
-            .putBoolean(BridgeContract.KEY_CURFEW_ENABLED, clean.curfewEnabled)
-            .putInt(BridgeContract.KEY_CURFEW_START_MIN, clean.curfewStartMinute)
-            .putInt(BridgeContract.KEY_CURFEW_END_MIN, clean.curfewEndMinute)
-            .putString(BridgeContract.KEY_APP_LANGUAGE, clean.language.id)
-            .putBoolean(BridgeContract.KEY_DIAGNOSTIC, clean.diagnosticEnabled)
-            .putLong(BridgeContract.KEY_FORCE_LOCK_AT_MS, clean.forceLockRequestedAtMs)
-            .putLong(BridgeContract.KEY_CONFIG_VERSION, clean.configVersion)
-            .commit()
+        val editor = configPrefs.edit()
+        BridgeContract.writeConfigToEditor(editor, clean)
+        if (isWorldReadableConfigActive) {
+            editor.putBoolean(KEY_WORLD_READABLE_MIGRATED, true)
+        }
+        editor.commit()
         return clean
     }
 
@@ -365,6 +337,7 @@ class LocalStore(context: Context) {
 
     companion object {
         private const val STATS_PREFS_NAME = "tiktok_focus_stats"
+        private const val KEY_WORLD_READABLE_MIGRATED = "_world_readable_migrated_v1"
         private const val MAX_DAYS_KEPT = 30
         private const val MAX_SESSION_LOGS = 20
 

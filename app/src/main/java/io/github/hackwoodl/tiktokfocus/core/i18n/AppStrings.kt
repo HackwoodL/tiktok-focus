@@ -3,13 +3,14 @@ package io.github.hackwoodl.tiktokfocus.core.i18n
 import io.github.hackwoodl.tiktokfocus.core.logic.TimeFormatter
 import io.github.hackwoodl.tiktokfocus.core.model.AppLanguage
 import io.github.hackwoodl.tiktokfocus.core.model.FloatingPillMode
+import io.github.hackwoodl.tiktokfocus.core.model.LogMode
 import io.github.hackwoodl.tiktokfocus.core.model.ModuleConfig
 import java.util.Locale
 
 /**
  * Pure Kotlin bilingual copy layer (Simplified Chinese / English).
  * Shared between the Jetpack Compose settings app and the zero-dependency native overlay
- * inside TikTok, supporting instant hot language switching over Binder IPC.
+ * inside TikTok, supporting instant hot language switching via XSharedPreferences / Binder IPC.
  */
 data class AppStrings(
     val isEnglish: Boolean,
@@ -134,8 +135,12 @@ data class AppStrings(
     val sectionAppEntrySubtitle: String,
     val toggleHideLauncherTitle: String,
     val toggleHideLauncherSubtitle: String,
-    val toggleDiagnosticTitle: String,
-    val toggleDiagnosticSubtitle: String,
+    val logPolicyTitle: String,
+    val logModeLabel: (LogMode) -> String,
+    val logModeSubtitle: (LogMode) -> String,
+    val logMaxEntriesTitle: String,
+    val logMaxEntriesSubtitle: String,
+    val logMaxEntriesLabel: (Int) -> String,
     val diagnosticCmdHint: String,
     val infoModuleVersion: String,
     val infoConfigSyncVersion: String,
@@ -251,7 +256,7 @@ data class AppStrings(
             notDetected = "未检测到",
             moduleActiveTitle = { ver -> "模块已激活并注入 TikTok $ver" },
             moduleWaitingTitle = "等待 TikTok 注入心跳",
-            moduleActiveSubtitle = "配置修改自动热同步生效，纯本地黑屏遮罩与静音",
+            moduleActiveSubtitle = "配置直读热同步（无需自启动权限），纯本地黑屏遮罩与静音",
             moduleWaitingSubtitle = { target -> "请在 LSPosed 勾选 TikTok（$target）并打开一次" },
             masterCardTitle = "首页信息流屏蔽",
             masterActiveDesc = "已开启纯黑保护，保留顶部搜索、私信、个人主页与单个视频",
@@ -281,7 +286,7 @@ data class AppStrings(
             editRulesButton = "调整自律规则",
 
             sectionBrowseCooldownTitle = "放风与冷静期",
-            sectionBrowseCooldownSubtitle = "默认每次放风 15 分钟，结束后强制锁定 2 小时",
+            sectionBrowseCooldownSubtitle = "默认每次放风 15 分钟，结束后强制锁定 2 小时；放风按固定时间窗连续计时，切后台不暂停",
             togglePermanentBlockTitle = "永久屏蔽模式",
             togglePermanentBlockSubtitle = "默认关闭；开启后立刻覆盖放风并彻底移除「刷一会儿」入口",
             defaultDurationTitle = "弹窗默认选中时长",
@@ -366,8 +371,24 @@ data class AppStrings(
             sectionAppEntrySubtitle = "支持从 LSPosed 管理器内直接打开本 Material 3 设置页",
             toggleHideLauncherTitle = "隐藏桌面应用图标",
             toggleHideLauncherSubtitle = "开启后仅从 LSPosed 管理器进入设置页，桌面更清爽",
-            toggleDiagnosticTitle = "诊断日志模式",
-            toggleDiagnosticSubtitle = "仅适配新版 TikTok 时开启，输出 Fragment 与底栏日志到 logcat",
+            logPolicyTitle = "日志输出策略",
+            logModeLabel = { mode ->
+                when (mode) {
+                    LogMode.OFF -> "关闭日志"
+                    LogMode.ERRORS_ONLY -> "仅错误"
+                    LogMode.VERBOSE -> "完整诊断"
+                }
+            },
+            logModeSubtitle = { mode ->
+                when (mode) {
+                    LogMode.OFF -> "全部静默，不向 logcat 与 LSPosed 输出任何日志"
+                    LogMode.ERRORS_ONLY -> "默认模式，仅记录异常错误（内置单进程上限，避免日志刷屏）"
+                    LogMode.VERBOSE -> "输出 Hook、配置同步、静音与视图诊断日志，用于排障与新版适配"
+                }
+            },
+            logMaxEntriesTitle = "单进程最大输出条数",
+            logMaxEntriesSubtitle = "达到上限后自动静默，切换模式或重启 TikTok 后重置计数",
+            logMaxEntriesLabel = { count -> if (count <= 0) "不限" else "$count 条" },
             diagnosticCmdHint = "排障命令：adb logcat -s TikTokFocus",
             infoModuleVersion = "模块版本",
             infoConfigSyncVersion = "配置热同步版本",
@@ -414,7 +435,7 @@ data class AppStrings(
             pickerTitle = "想刷多久？",
             pickerSubtitle = { cd, rem ->
                 buildString {
-                    append("到点自动恢复黑屏")
+                    append("到点自动恢复黑屏（切后台连续计时）")
                     if (cd != null) append("，结束后强制锁定 $cd")
                     if (rem != null) append("\n今日剩余额度：$rem 分钟")
                 }
@@ -463,7 +484,7 @@ data class AppStrings(
             notDetected = "Not detected",
             moduleActiveTitle = { ver -> "Active in TikTok $ver" },
             moduleWaitingTitle = "Waiting for TikTok hook",
-            moduleActiveSubtitle = "Changes sync live with zero restart, local AMOLED shield & mute only",
+            moduleActiveSubtitle = "Settings sync live without autostart permission; local AMOLED shield & mute only",
             moduleWaitingSubtitle = { target -> "Enable TikTok ($target) in LSPosed and open it once" },
             masterCardTitle = "Block Home Feeds",
             masterActiveDesc = "Pure-black shield active; Search, Inbox, Profile & single videos stay usable",
@@ -493,7 +514,7 @@ data class AppStrings(
             editRulesButton = "Edit Rules",
 
             sectionBrowseCooldownTitle = "Timed Breaks & Cooldown",
-            sectionBrowseCooldownSubtitle = "Default 15 min break followed by 2h mandatory lock",
+            sectionBrowseCooldownSubtitle = "Default 15 min break then 2h lock; fixed continuous timer (does not pause in background)",
             togglePermanentBlockTitle = "Permanent block mode",
             togglePermanentBlockSubtitle = "Off by default; immediately locks active breaks and removes the Take a Break button",
             defaultDurationTitle = "Default break duration",
@@ -578,8 +599,24 @@ data class AppStrings(
             sectionAppEntrySubtitle = "Accessible directly from LSPosed Manager",
             toggleHideLauncherTitle = "Hide launcher icon",
             toggleHideLauncherSubtitle = "Access settings via LSPosed Manager only",
-            toggleDiagnosticTitle = "Diagnostic logging",
-            toggleDiagnosticSubtitle = "Logs matched fragments and bottom-bar states to logcat for debugging",
+            logPolicyTitle = "Logging policy",
+            logModeLabel = { mode ->
+                when (mode) {
+                    LogMode.OFF -> "Off"
+                    LogMode.ERRORS_ONLY -> "Errors only"
+                    LogMode.VERBOSE -> "Verbose"
+                }
+            },
+            logModeSubtitle = { mode ->
+                when (mode) {
+                    LogMode.OFF -> "Silent — suppresses all logcat and LSPosed log output"
+                    LogMode.ERRORS_ONLY -> "Default — logs errors only with a built-in per-process cap"
+                    LogMode.VERBOSE -> "Logs hooks, config sync, mute, and view diagnostics for debugging"
+                }
+            },
+            logMaxEntriesTitle = "Max entries per process",
+            logMaxEntriesSubtitle = "Auto-silences once reached; resets when switching mode or restarting TikTok",
+            logMaxEntriesLabel = { count -> if (count <= 0) "Unlimited" else "$count" },
             diagnosticCmdHint = "Command: adb logcat -s TikTokFocus",
             infoModuleVersion = "Module version",
             infoConfigSyncVersion = "Sync version",
@@ -626,7 +663,7 @@ data class AppStrings(
             pickerTitle = "Browse for how long?",
             pickerSubtitle = { cd, rem ->
                 buildString {
-                    append("Auto-locks when time expires")
+                    append("Auto-locks when time expires (fixed window, continues in background)")
                     if (cd != null) append(", followed by $cd lock")
                     if (rem != null) append("\nRemaining today: $rem min")
                 }

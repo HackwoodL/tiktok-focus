@@ -4,6 +4,7 @@ import android.os.Process
 import de.robv.android.xposed.IXposedHookLoadPackage
 import de.robv.android.xposed.callbacks.XC_LoadPackage
 import io.github.hackwoodl.tiktokfocus.core.model.ModuleConfig
+import io.github.hackwoodl.tiktokfocus.hook.HostBridgeClient
 import io.github.hackwoodl.tiktokfocus.hook.TikTokAudioSilencer
 import io.github.hackwoodl.tiktokfocus.hook.TikTokBottomBarGuard
 import io.github.hackwoodl.tiktokfocus.hook.TikTokFeedGuard
@@ -26,6 +27,8 @@ class HookEntry : IXposedHookLoadPackage {
         }
 
         try {
+            // Preload config via LSPosed XSharedPreferences and apply log policy immediately (zero IPC, zero autostart)
+            HostBridgeClient.preloadConfig()
             XLog.i("TikTokFocus v${BuildConfig.VERSION_NAME} 注入 ${lpparam.packageName} 主进程 pid=${Process.myPid()}")
             val silencer = TikTokAudioSilencer()
             silencer.install(lpparam.classLoader)

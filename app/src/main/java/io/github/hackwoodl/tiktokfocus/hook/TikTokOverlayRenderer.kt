@@ -498,6 +498,7 @@ class TikTokOverlayRenderer(
 
     private fun onActionPillClicked(view: View) {
         try {
+            HostBridgeClient.refreshConfigIfNeeded(bypassThrottle = true)
             val cfg = HostBridgeClient.config
             val s = HostBridgeClient.resolveStrings(cfg.language)
             val decision = evaluateCurrentGate()

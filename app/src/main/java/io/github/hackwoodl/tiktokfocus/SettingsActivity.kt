@@ -22,6 +22,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import io.github.hackwoodl.tiktokfocus.core.i18n.AppStrings
 import io.github.hackwoodl.tiktokfocus.core.logic.DisciplineEngine
 import io.github.hackwoodl.tiktokfocus.core.model.AppLanguage
+import io.github.hackwoodl.tiktokfocus.core.model.LogMode
 import io.github.hackwoodl.tiktokfocus.core.model.ModuleConfig
 import io.github.hackwoodl.tiktokfocus.ipc.BridgeContract
 import io.github.hackwoodl.tiktokfocus.ipc.LocalStore
@@ -43,6 +44,9 @@ class SettingsActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
+        val initialConfig = store.readConfig()
+        XLog.configure(initialConfig.logMode, initialConfig.logMaxEntries)
+
         if (maybeHandleControlIntent(intent)) {
             finish()
             return
@@ -51,7 +55,7 @@ class SettingsActivity : ComponentActivity() {
         enableEdgeToEdge()
 
         setContent {
-            var config by remember { mutableStateOf(store.readConfig()) }
+            var config by remember { mutableStateOf(initialConfig) }
             var summary by remember { mutableStateOf(store.readUsageSummary()) }
             var timerSnapshot by remember { mutableStateOf(store.readMirroredTimer()) }
             var launcherHidden by remember { mutableStateOf(isLauncherIconHidden()) }
@@ -67,7 +71,9 @@ class SettingsActivity : ComponentActivity() {
                         val nowMono = SystemClock.elapsedRealtime()
                         nowWallMs = nowWall
                         nowMonoMs = nowMono
-                        config = store.readConfig()
+                        val latestCfg = store.readConfig()
+                        XLog.configure(latestCfg.logMode, latestCfg.logMaxEntries)
+                        config = latestCfg
                         summary = store.readUsageSummary(nowWall)
                         timerSnapshot = store.readMirroredTimer()
                         launcherHidden = isLauncherIconHidden()
@@ -112,6 +118,7 @@ class SettingsActivity : ComponentActivity() {
                         val nowWall = System.currentTimeMillis()
                         val nowMono = SystemClock.elapsedRealtime()
                         val (savedCfg, savedSnap) = store.writeConfigAndSettleIfPermanent(updated, nowWall, nowMono)
+                        XLog.configure(savedCfg.logMode, savedCfg.logMaxEntries)
                         nowWallMs = nowWall
                         nowMonoMs = nowMono
                         config = savedCfg
@@ -180,7 +187,14 @@ class SettingsActivity : ComponentActivity() {
             cur = cur.copy(showHint = ex.getBoolean(BridgeContract.KEY_SHOW_HINT)); handled = true
         }
         if (ex.containsKey(BridgeContract.KEY_DIAGNOSTIC)) {
-            cur = cur.copy(diagnosticEnabled = ex.getBoolean(BridgeContract.KEY_DIAGNOSTIC)); handled = true
+            val diag = ex.getBoolean(BridgeContract.KEY_DIAGNOSTIC)
+            cur = cur.copy(logMode = if (diag) LogMode.VERBOSE else LogMode.ERRORS_ONLY); handled = true
+        }
+        if (ex.containsKey(BridgeContract.KEY_LOG_MODE)) {
+            cur = cur.copy(logMode = LogMode.fromId(ex.getString(BridgeContract.KEY_LOG_MODE))); handled = true
+        }
+        if (ex.containsKey(BridgeContract.KEY_LOG_MAX_ENTRIES)) {
+            cur = cur.copy(logMaxEntries = ex.getInt(BridgeContract.KEY_LOG_MAX_ENTRIES)); handled = true
         }
         if (ex.containsKey(BridgeContract.KEY_TIMER_ENABLED)) {
             cur = cur.copy(timerEnabled = ex.getBoolean(BridgeContract.KEY_TIMER_ENABLED)); handled = true
@@ -194,6 +208,9 @@ class SettingsActivity : ComponentActivity() {
         if (ex.containsKey(BridgeContract.KEY_DEFAULT_SESSION_MIN)) {
             cur = cur.copy(defaultSessionMinutes = ex.getInt(BridgeContract.KEY_DEFAULT_SESSION_MIN)); handled = true
         }
+        if (ex.containsKey(BridgeContract.KEY_MAX_SESSION_MIN)) {
+            cur = cur.copy(maxSessionMinutes = ex.getInt(BridgeContract.KEY_MAX_SESSION_MIN)); handled = true
+        }
         if (ex.containsKey(BridgeContract.KEY_APP_LANGUAGE)) {
             cur = cur.copy(language = AppLanguage.fromId(ex.getString(BridgeContract.KEY_APP_LANGUAGE))); handled = true
         }
@@ -201,7 +218,8 @@ class SettingsActivity : ComponentActivity() {
         val nowWall = System.currentTimeMillis()
         val nowMono = SystemClock.elapsedRealtime()
         val (saved, _) = store.writeConfigAndSettleIfPermanent(cur, nowWall, nowMono)
-        android.util.Log.i(ModuleConfig.LOG_TAG, "control intent applied ver=${saved.configVersion} master=${saved.masterEnabled} perm=${saved.permanentBlockMode} follow=${saved.allowFollowTab}")
+        XLog.configure(saved.logMode, saved.logMaxEntries)
+        XLog.i("control intent applied ver=${saved.configVersion} master=${saved.masterEnabled} perm=${saved.permanentBlockMode} follow=${saved.allowFollowTab} log=${saved.logMode.id}/${saved.logMaxEntries}")
         return true
     }
 

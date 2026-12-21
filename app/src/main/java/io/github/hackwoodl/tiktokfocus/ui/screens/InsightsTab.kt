@@ -38,6 +38,7 @@ import androidx.compose.ui.unit.dp
 import io.github.hackwoodl.tiktokfocus.BuildConfig
 import io.github.hackwoodl.tiktokfocus.core.model.AppLanguage
 import io.github.hackwoodl.tiktokfocus.core.model.DailyUsageRecord
+import io.github.hackwoodl.tiktokfocus.core.model.LogMode
 import io.github.hackwoodl.tiktokfocus.core.model.ModuleConfig
 import io.github.hackwoodl.tiktokfocus.core.model.UsageSummary
 import io.github.hackwoodl.tiktokfocus.ui.LocalStrings
@@ -54,7 +55,8 @@ fun InsightsTab(
     launcherIconHidden: Boolean,
     onSelectLanguage: (AppLanguage) -> Unit,
     onToggleLauncherIconHidden: (Boolean) -> Unit,
-    onToggleDiagnostic: (Boolean) -> Unit,
+    onSelectLogMode: (LogMode) -> Unit,
+    onSelectLogMaxEntries: (Int) -> Unit,
     onClearStats: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -188,14 +190,57 @@ fun InsightsTab(
 
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
 
-                SwitchRow(
-                    title = s.toggleDiagnosticTitle,
-                    subtitle = s.toggleDiagnosticSubtitle,
-                    checked = config.diagnosticEnabled,
-                    onCheckedChange = onToggleDiagnostic
-                )
+                Column {
+                    Text(
+                        text = s.logPolicyTitle,
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Medium,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    Spacer(Modifier.height(2.dp))
+                    Text(
+                        text = s.logModeSubtitle(config.logMode),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        LogMode.entries.forEach { mode ->
+                            FilterChip(
+                                selected = config.logMode == mode,
+                                onClick = { onSelectLogMode(mode) },
+                                label = { Text(s.logModeLabel(mode)) }
+                            )
+                        }
+                    }
+                }
 
-                if (config.diagnosticEnabled) {
+                if (config.logMode == LogMode.VERBOSE) {
+                    Column {
+                        Text(
+                            text = s.logMaxEntriesTitle,
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.Medium,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        Spacer(Modifier.height(2.dp))
+                        Text(
+                            text = s.logMaxEntriesSubtitle,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Spacer(Modifier.height(8.dp))
+                        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            ModuleConfig.LOG_MAX_ENTRY_PRESETS.forEach { preset ->
+                                FilterChip(
+                                    selected = config.logMaxEntries == preset,
+                                    onClick = { onSelectLogMaxEntries(preset) },
+                                    label = { Text(s.logMaxEntriesLabel(preset)) }
+                                )
+                            }
+                        }
+                    }
+
                     Surface(
                         shape = RoundedCornerShape(12.dp),
                         color = MaterialTheme.colorScheme.surfaceContainerHigh

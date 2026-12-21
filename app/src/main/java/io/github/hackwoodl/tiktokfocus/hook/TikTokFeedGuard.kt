@@ -201,6 +201,7 @@ class TikTokFeedGuard(
                         mainActivityRef = WeakReference(act)
                         lastTopSafIsHome = resolveLiveTopSafIsHome(act)
                         HostBridgeClient.refreshConfigIfNeeded(bypassThrottle = true)
+                        HostBridgeClient.reportHeartbeatIfNeeded()
                         applyForceLockIfRequested()
                         settleIfExpiredUnsettled()
                         bottomBarGuard.flushColdBootTabDelayIfNeeded()
